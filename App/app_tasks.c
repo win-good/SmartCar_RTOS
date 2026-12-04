@@ -10,7 +10,7 @@
  *              （雷达+视觉共同确认也走此档）→ 转向避让；黄灯；3kHz 50ms 间歇
  *   三级预警 ：任一红外触发(左/右电位器均调至约10cm) → 黄灯(与二级共用)；
  *              2.5kHz 滴答变调(频率/间歇与二级不同)；自动转向/死胡同掉头
- *   四级警报 ：任一超声波<3cm 或 烟雾/酒精超阈值 → 红灯 + 4kHz 长鸣 +
+ *   四级警报 ：任一超声波<3cm 或 烟雾超阈值 → 红灯 + 4kHz 长鸣 +
  *              任何模式速度强制清零
  * 职责划分：四路超声波全部联动——前=1/2/4级，左/右/后=2级(<20cm)/4级(<3cm)，
  *          并参与转向选向与死胡同掉头；红外只反馈三级；
@@ -22,7 +22,7 @@
  *   "MA"=切模式1 → 回 "[OK] Mode1 Normal"（切过去自动巡航前进）
  *   "MB"=切模式2 → 回 "[OK] Mode2 Fusion"（切过去自动巡航前进）
  *   "MC"=切模式3 → 回 "[OK] Mode3 Remote"（切过去立即停止静止）
- *   "TH"=查询温湿度 → 回 "T:26C H:55%"     "GAS"=查询气体/酒精 → 回 "MQ2:512 MQ3:480 OK"
+ *   "TH"=查询温湿度 → 回 "T:26C H:55%"     "GAS"=查询烟雾 → 回 "MQ2:512 OK"
  *   "W"=前进→回"[OK] FWD"  "S"=后退→回"[OK] BACK"  "A"=左转→回"[OK] LEFT"
  *   "D"=右转→回"[OK] RIGHT" "U"=掉头→回"[OK] UTURN" "X"=停止→回"[OK] STOP"
  *   未识别指令 → 回 "[ERR] Unknown:xxx"（附带收到的原文便于排查）。
@@ -192,15 +192,15 @@ static uint8_t CalcAlertLevel(const SensorData_t *s, uint8_t moving)
     /* 2026-08-29：静止状态超声波/红外/雷达/视觉一律不参与预警（方便调试）；
      * 气体超标独立于运动状态，静止时仍报四级（安全项）。 */
     if (!moving) {
-        return (uint8_t)(((s->mq2_ok == 0u) || (s->mq3_ok == 0u)) ? ALERT_LEVEL4 : ALERT_NONE);
+        return (uint8_t)((s->mq2_ok == 0u) ? ALERT_LEVEL4 : ALERT_NONE);
     }
 
-    /* --- 四级警报：任一超声波 <3cm 或 烟雾/酒精超阈值 --- */
+    /* --- 四级警报：任一超声波 <3cm 或 烟雾超阈值 --- */
     if (DistNear(s->dist_front_cm, TH_CRITICAL_CM) ||
         DistNear(s->dist_left_cm,  TH_CRITICAL_CM) ||
         DistNear(s->dist_right_cm, TH_CRITICAL_CM) ||
         DistNear(s->dist_back_cm,  TH_CRITICAL_CM) ||
-        (s->mq2_ok == 0u) || (s->mq3_ok == 0u)) {
+        (s->mq2_ok == 0u)) {
         return ALERT_LEVEL4;
     }
 
@@ -390,9 +390,7 @@ void TaskSensor_Start(void *argument)
 
         /* 4. 气体 */
         g_sensor.mq2_raw = GasSensor_GetMQ2();
-        g_sensor.mq3_raw = GasSensor_GetMQ3();
         g_sensor.mq2_ok  = (g_sensor.mq2_raw < GAS_MQ2_THRESHOLD) ? 1u : 0u;
-        g_sensor.mq3_ok  = (g_sensor.mq3_raw < GAS_MQ3_THRESHOLD) ? 1u : 0u;
 
         /* 5. MPU6050 航向积分（2026-08-28 改异步初始化 + 失败自愈）：
          *    - 未完成初始化时：每 500ms 重试一次 MPU6050_TaskInit()（内部先做
@@ -778,14 +776,14 @@ void TaskBt_Start(void *argument)
                     HAL_UART_Transmit(&huart1, (uint8_t *)rep, (uint16_t)n, 80);
                 }
                 else if (strcmp(line, "GAS") == 0) {
-                    /* 2026-08-29 气体/酒精状态查询：与 TH 同构，直接回传不入队列。
-                     * 回传 "MQ2:xxx MQ3:xxx OK/ALARM"——数值为 ADC 原始值，
-                     * OK=两者均在阈值内，ALARM=任一超标（与四级预警判定一致） */
-                    uint16_t m2 = GasSensor_GetMQ2(), m3 = GasSensor_GetMQ3();
+                    /* 2026-08-29 烟雾状态查询：与 TH 同构，直接回传不入队列。
+                     * 回传 "MQ2:xxx OK/ALARM"——数值为 ADC 原始值，
+                     * OK=在阈值内，ALARM=超标（与四级预警判定一致） */
+                    uint16_t m2 = GasSensor_GetMQ2();
                     char rep[40];
-                    int n = snprintf(rep, sizeof(rep), "MQ2:%u MQ3:%u %s\r\n",
-                                     m2, m3,
-                                     ((m2 >= GAS_MQ2_THRESHOLD) || (m3 >= GAS_MQ3_THRESHOLD))
+                    int n = snprintf(rep, sizeof(rep), "MQ2:%u %s\r\n",
+                                     m2,
+                                     (m2 >= GAS_MQ2_THRESHOLD)
                                          ? "ALARM" : "OK");
                     HAL_UART_Transmit(&huart1, (uint8_t *)rep, (uint16_t)n, 80);
                 }
@@ -1070,15 +1068,14 @@ void TaskDisplay_Start(void *argument)
         OLED_ShowString(64, 24,"B:", OLED_8X16);  OLED_ShowDistCm(80, 24, g_sensor.dist_back_cm);
 
         {
-            /* 第4行：气体状态 + 雷达距离（Q2/Q3 = MQ-2/MQ-3 是否在阈值内，
+            /* 第4行：气体状态 + 雷达距离（Q2 = MQ-2 是否在阈值内，
              * R:xx = 雷达最近运动目标距离 cm，R:-- = 无目标）。
              * 2026-09-05：排查电机问题用的 HB/CCR 诊断探针已移除，恢复纯净显示。 */
             char rstr[8];
             if (g_sensor.radar_present) snprintf(rstr, sizeof(rstr), "%u", (unsigned)g_sensor.radar_dist_cm);
             else                        snprintf(rstr, sizeof(rstr), "--");
-            snprintf(buf, sizeof(buf), "Q2:%s Q3:%s R:%s",
+            snprintf(buf, sizeof(buf), "Q2:%s R:%s",
                      g_sensor.mq2_ok ? "OK" : "ER",
-                     g_sensor.mq3_ok ? "OK" : "ER",
                      rstr);
         }
         OLED_ShowString(0, 40, "                     ", OLED_6X8);
@@ -1101,7 +1098,7 @@ void TaskDisplay_Start(void *argument)
                 DistNear(g_sensor.dist_left_cm,  TH_CRITICAL_CM) ||
                 DistNear(g_sensor.dist_right_cm, TH_CRITICAL_CM) ||
                 DistNear(g_sensor.dist_back_cm,  TH_CRITICAL_CM))) ||
-                (g_sensor.mq2_ok == 0u) || (g_sensor.mq3_ok == 0u)) strcat(l3, "4 ");
+                (g_sensor.mq2_ok == 0u)) strcat(l3, "4 ");
             snprintf(buf, sizeof(buf), "ALARM:%-13s", (l3[0] ? l3 : "--"));
             OLED_ShowString(0, 48, "                     ", OLED_6X8);
             OLED_ShowString(0, 48, buf, OLED_6X8);
