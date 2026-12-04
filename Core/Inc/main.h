@@ -99,7 +99,7 @@ void Error_Handler(void);
 #define KEY_MODE1_GPIO_Port GPIOD
 #define KEY_MODE2_Pin       GPIO_PIN_1
 #define KEY_MODE2_GPIO_Port GPIOD
-#define KEY_MODE3_Pin       GPIO_PIN_2
+#define KEY_MODE3_Pin       GPIO_PIN_3
 #define KEY_MODE3_GPIO_Port GPIOD
 
 /* USER CODE END Private defines */

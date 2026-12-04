@@ -18,7 +18,7 @@
  * 距离"无效值"约定：HC-SR04 超量程/无回波返回 0xFFFF，凡参与分级比较必须
  *          先判 d<=DIST_VALID_MAX_CM，避免把无效值当 0cm 误触发四级。
  *
- * 蓝牙协议（JDY-31，USART1 9600，手机串口助手发送字符串；2026-08-24 增强）：
+ * 蓝牙协议（JDY-31，UART5 9600，手机串口助手发送字符串；2026-08-24 增强）：
  *   "MA"=切模式1 → 回 "[OK] Mode1 Normal"（切过去自动巡航前进）
  *   "MB"=切模式2 → 回 "[OK] Mode2 Fusion"（切过去自动巡航前进）
  *   "MC"=切模式3 → 回 "[OK] Mode3 Remote"（切过去立即停止静止）
@@ -30,7 +30,7 @@
  *   每条指令收到即回传状态文本；W/S/A/D/U 在非模式3 下发会自动切到模式3 再执行，
  *   "X" 停止在任意模式下都立即生效——修复旧版"前进后退无反馈、停止按两次"的 BUG。
  *
- * 模式按键（2026-08-24 新增，PD0/PD1/PD2，内部上拉低有效）：
+ * 模式按键（2026-08-24 新增，PD0/PD1/PD3，内部上拉低有效）：
  *   按键1=模式1 / 按键2=模式2 / 按键3=模式3，与蓝牙 MA/MB/MC 等效；
  *   消抖用"按下锁定 + 三键全松解锁"，长按不会连切。
  *
@@ -49,7 +49,7 @@
 #include "dht11.h"
 #include "beep.h"
 #include "mpu6050.h"
-#include "usart.h"   /* huart1：JDY-31 蓝牙 */
+#include "usart.h"   /* huart5：JDY-31 蓝牙 */
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>   /* atoi：K230 视觉行解析（2026-08-28） */
@@ -121,16 +121,16 @@ static uint8_t  s_k230_rx_byte;
 static uint8_t  s_k230_ring[96];              /* K230 视觉按行上报，单行很短 */
 static volatile uint16_t s_k230_rd = 0, s_k230_wr = 0;
 
-/* UART 接收完成回调（USART1/3/6 中断上下文，优先级 5 满足 FreeRTOS 要求） */
+/* UART 接收完成回调（UART5/3/6 中断上下文，优先级 5 满足 FreeRTOS 要求） */
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
-    if (huart->Instance == USART1) {
+    if (huart->Instance == UART5) {
         uint16_t next = (uint16_t)((s_bt_wr + 1u) & 0x3Fu);
         if (next != s_bt_rd) {                 /* 满则丢弃最旧，防溢出崩溃 */
             s_bt_ring[s_bt_wr] = s_bt_rx_byte;
             s_bt_wr = next;
         }
-        HAL_UART_Receive_IT(&huart1, &s_bt_rx_byte, 1);   /* 续接下一字节 */
+        HAL_UART_Receive_IT(&huart5, &s_bt_rx_byte, 1);   /* 续接下一字节 */
     } else if (huart->Instance == USART6) {    /* LD2450 雷达 256000 */
         uint16_t next = (uint16_t)((s_radar_wr + 1u) & 0xFFu);
         if (next != s_radar_rd) {
@@ -480,7 +480,7 @@ void TaskDecision_Start(void *argument)
         MPU6050_ResetYaw(); } while (0)
 
     for (;;) {
-        /* ---------- 0. 模式按键（PD0/PD1/PD2，2026-08-24 新增） ----------
+        /* ---------- 0. 模式按键（PD0/PD1/PD3，2026-08-24 新增） ----------
          * 与蓝牙 MA/MB/MC 等效：按键1=模式1 / 按键2=模式2 / 按键3=模式3。
          * 消抖策略：首次检测到按下立即切换并置 key_lock，三键全部松开才解锁，
          * 长按不会连续切换；20ms 任务周期天然滤除毫秒级抖动。 */
@@ -716,7 +716,7 @@ void TaskMotor_Start(void *argument)
 /* 蓝牙状态回传辅助：把固定字符串发给手机（9600 下 20 字节约 20ms，80ms 超时足够） */
 static void Bt_Send(const char *s)
 {
-    HAL_UART_Transmit(&huart1, (uint8_t *)s, (uint16_t)strlen(s), 80);
+    HAL_UART_Transmit(&huart5, (uint8_t *)s, (uint16_t)strlen(s), 80);
 }
 
 void TaskBt_Start(void *argument)
@@ -726,7 +726,7 @@ void TaskBt_Start(void *argument)
     uint8_t len = 0;
     uint32_t last_byte_tick = osKernelGetTickCount();
 
-    HAL_UART_Receive_IT(&huart1, &s_bt_rx_byte, 1);   /* 启动中断接收 */
+    HAL_UART_Receive_IT(&huart5, &s_bt_rx_byte, 1);   /* 启动中断接收 */
 
     for (;;) {
         int c = Bt_RingGet();
@@ -773,7 +773,7 @@ void TaskBt_Start(void *argument)
                     char rep[24];
                     int n = snprintf(rep, sizeof(rep), "T:%dC H:%u%%\r\n",
                                      g_sensor.temp_c, g_sensor.humi_pct);
-                    HAL_UART_Transmit(&huart1, (uint8_t *)rep, (uint16_t)n, 80);
+                    HAL_UART_Transmit(&huart5, (uint8_t *)rep, (uint16_t)n, 80);
                 }
                 else if (strcmp(line, "GAS") == 0) {
                     /* 2026-08-29 烟雾状态查询：与 TH 同构，直接回传不入队列。
@@ -785,7 +785,7 @@ void TaskBt_Start(void *argument)
                                      m2,
                                      (m2 >= GAS_MQ2_THRESHOLD)
                                          ? "ALARM" : "OK");
-                    HAL_UART_Transmit(&huart1, (uint8_t *)rep, (uint16_t)n, 80);
+                    HAL_UART_Transmit(&huart5, (uint8_t *)rep, (uint16_t)n, 80);
                 }
                 else { hit = 0u; Bt_Send("[ERR] Unknown\r\n"); }
                 if (hit && (cmd.cmd != 0u)) {
