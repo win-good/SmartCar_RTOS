@@ -14,7 +14,7 @@
  *              任何模式速度强制清零
  * 职责划分：四路超声波全部联动——前=1/2/4级，左/右/后=2级(<20cm)/4级(<3cm)，
  *          并参与转向选向与死胡同掉头；红外只反馈三级；
- *          雷达/视觉=一级与二级（视觉目标或雷达(1.5m,3m]→一级；雷达≤1.5m→二级）。
+ *          雷达/视觉=一级与二级（视觉目标或雷达(0.3m,3m]→一级；雷达≤0.3m→二级）。
  * 距离"无效值"约定：HC-SR04 超量程/无回波返回 0xFFFF，凡参与分级比较必须
  *          先判 d<=DIST_VALID_MAX_CM，避免把无效值当 0cm 误触发四级。
  *
@@ -55,10 +55,10 @@
 #include <stdlib.h>   /* atoi：K230 视觉行解析（2026-08-28） */
 
 /* ============================ 私有定义 ============================ */
-#define DIST_VALID_MAX_CM   300u
+#define DIST_VALID_MAX_CM   50u   /* 有效上限50cm：HC-SR04可靠2-50cm,硬件极限约60cm */
 
 /* 预警阈值（cm，2026-08-28 四级预警定稿） */
-#define TH_WARN_CM          100u  /* 一级：前超声波 <1m → 减速             */
+#define TH_WARN_CM          50u   /* 一级：前超声波 <50cm → 减速            */
 #define TH_ALARM_CM         30u   /* 二级：前超声波 <30cm → 转向避让        */
 #define TH_SIDE_CM          20u   /* 二级：左/右/后超声波 <20cm → 转向避让  */
 #define TH_CRITICAL_CM       3u   /* 四级：任一超声波(含后) <3cm → 强制制动 */
@@ -220,7 +220,7 @@ static uint8_t CalcAlertLevel(const SensorData_t *s, uint8_t moving)
         return ALERT_LEVEL2;
     }
 
-    /* --- 一级：前<1m / 视觉目标 / 雷达∈(1.5m,3m] --- */
+    /* --- 一级：前<50cm / 视觉目标 / 雷达∈(0.3m,3m] --- */
     if (DistNear(s->dist_front_cm, TH_WARN_CM)) {
         return ALERT_LEVEL1;
     }
@@ -335,7 +335,7 @@ static void PlanModeNormal(const SensorData_t *s, Decision_t *out)
      * 出范围后条件不成立，自动恢复直行分支。 */
     if (ApplySideVeer(s, out)) return;
 
-    /* 一级：前 <1m → 减速直行（带航向修正） */
+    /* 一级：前 <50cm → 减速直行（带航向修正） */
     if (DistNear(df, TH_WARN_CM)) { ApplyYawCorrection(SPEED_SLOW, out); return; }
 
     /* 后方联动：后 <20cm → 禁止倒车（巡航直行拉开距离，倒车保护） */
