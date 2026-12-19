@@ -70,7 +70,7 @@
 #define configMINIMAL_STACK_SIZE                 ((uint16_t)128)
 /* 2026-09-05：堆由 20KB 扩到 36KB——各任务栈防御性加大后总需求约 29KB，
  * 若不改此处，osThreadNew 会因堆不足返回 NULL（任务建不起来，整机异常）。
- * F407VGT6 有 192KB SRAM，36KB 堆余量充足。 */
+ * F407VET6 有 192KB SRAM，36KB 堆余量充足。 */
 #define configTOTAL_HEAP_SIZE                    ((size_t)36864)
 #define configMAX_TASK_NAME_LEN                  ( 16 )
 #define configUSE_TRACE_FACILITY                 1
