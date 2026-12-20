@@ -29,7 +29,7 @@
  *   "D"=右转→回"[OK] RIGHT" "U"=掉头→回"[OK] UTURN" "X"=停止→回"[OK] STOP"
  *   未识别指令 → 回 "[ERR] Unknown:xxx"（附带收到的原文便于排查）。
  *   2026-08-28 容错：指令大小写不敏感（w 与 W 等效），帧内/帧尾空白自动忽略。
- *   每条指令收到即回传状态文本；W/S/A/D/U 在非模式3 下发会自动切到模式3 再执行，
+ *   每条指令收到即回传状态文本；W/S/A/D/U/X 在非模式3 下发会自动切到模式3 再执行，
  *   "X" 停止在任意模式下都立即生效——修复旧版"前进后退无反馈、停止按两次"的 BUG。
  *
  * 模式按键（2026-08-24 新增，PD0/PD1/PD3，内部上拉低有效）：
@@ -80,8 +80,8 @@
 #define TH_RADAR_LVL1_CM    300u  /* 一级：雷达目标 ∈ (50cm,300cm]           */
 #define TH_RADAR_LVL2_CM     50u  /* 二级：雷达距离 ≤50cm（含雷达+视觉确认） */
 #define RADAR_MAX_CM        600u  /* LD2450 量程约 6m，超此值视为无效        */
-#define RADAR_TIMEOUT_MS    800u  /* 超过该时长无雷达上报 → 目标视为离开     */
-#define VIS_TIMEOUT_MS      800u  /* 视觉目标记忆时长（目标走出画面后渐消）   */
+#define RADAR_TIMEOUT_MS    200u  /* 超过该时长无雷达上报 → 目标视为离开（2026-12-20 由800收紧） */
+#define VIS_TIMEOUT_MS      200u  /* 视觉目标记忆时长（2026-12-20 由800收紧至200ms渐消）        */
 /* 2026-09-05：静止目标过滤阈值(cm/s)。|速度| 小于此值的目标视为静止
  * （墙/桌腿/家具等），不参与预警——解决近处静止物误报二级。
  * 调大=只报明显运动的目标（更抗误报）；调 0=完全不过滤（旧行为）。 */
@@ -487,9 +487,11 @@ void TaskDecision_Start(void *argument)
 
         /* ---------- 1. 蓝牙指令 ---------- */
         while (osMessageQueueGet(q_bt_cmd, &cmd, NULL, 0) == osOK) {
-            /* 2026-08-24：TaskBt 对"非模式3下发的遥控指令"置 arg[0]=1，
-             * 此处自动切入模式3 再执行，保证手机端"发W车就走"，与回传文本一致 */
-            if ((cmd.arg[0] == 1) && (g_decision.mode != MODE_BLUETOOTH)) {
+            /* 2026-12-20 修复：跨模式自动切3 改由决策侧按指令类型直接判定（含 U/X），
+             * 不再单依赖 TaskBt 的 arg[0] 标志——旧版 X 不在置位范围、非模式3 下只清零
+             * 一个周期就被模式1/2 规划覆盖，U 亦存在不切不生效风险。现遥控指令一律先切3。 */
+            if ((cmd.cmd >= BT_CMD_FWD) && (cmd.cmd <= BT_CMD_STOP) &&
+                (g_decision.mode != MODE_BLUETOOTH)) {
                 ENTER_REMOTE_MODE();   /* 遥控指令跨模式下发 → 先切模式3（随后该指令立即执行） */
             }
             switch (cmd.cmd) {
@@ -559,6 +561,9 @@ void TaskDecision_Start(void *argument)
             if (g_decision.rc_active) {
                 g_decision.target_speed_l = g_decision.rc_speed_l;
                 g_decision.target_speed_r = g_decision.rc_speed_r;
+            } else {
+                g_decision.target_speed_l = 0;   /* 无遥控指令保持停止，不留上一轮速度 */
+                g_decision.target_speed_r = 0;
             }
             break;
         default: g_decision.mode = MODE_NORMAL; break;
@@ -745,10 +750,10 @@ void TaskBt_Start(void *argument)
                 uint8_t hit = 1u;
                 /* 2026-08-24 重构：
                  *  1) 每条合法指令"收到即回传"状态文本，手机端必有反馈；
-                 *  2) 遥控指令(W/S/A/D/U)若当前不在模式3，先置自动切模式3
+                 *  2) 遥控指令(W/S/A/D/U/X)若当前不在模式3，先置自动切模式3
                  *     标志随指令入队，决策任务执行切模式——修复旧版"有反馈车不动、
                  *     停止要按两次"的体验 BUG（根因：遥控速度只作用于模式3）；
-                 *  3) "X" 停止任何模式立即生效（决策任务内已做跨模式清零）；
+                 *  3) "X" 停止任何模式立即生效（同周期清零+自动切模式3保持停止）；
                  *  4) 未识别指令回 [ERR]，便于手机端排查拼写问题。 */
                 if      (strcmp(line, "MA") == 0) { cmd.cmd = BT_CMD_MODE1; Bt_Send("[OK] Mode1 Normal\r\n"); }
                 else if (strcmp(line, "MB") == 0) { cmd.cmd = BT_CMD_MODE2; Bt_Send("[OK] Mode2 Fusion\r\n"); }
@@ -780,8 +785,9 @@ void TaskBt_Start(void *argument)
                 }
                 else { hit = 0u; Bt_Send("[ERR] Unknown\r\n"); }
                 if (hit && (cmd.cmd != 0u)) {
-                    /* 遥控指令且不在模式3：arg[0]=1 通知决策任务自动切模式3 */
-                    if ((cmd.cmd >= BT_CMD_FWD) && (cmd.cmd <= BT_CMD_UTURN) &&
+                    /* 遥控指令(含X)且不在模式3：arg[0]=1 提示决策任务自动切模式3；
+                     * 决策侧另按指令类型兜底判定，双保险保证 U/X 跨模式必切必生效 */
+                    if ((cmd.cmd >= BT_CMD_FWD) && (cmd.cmd <= BT_CMD_STOP) &&
                         (g_decision.mode != MODE_BLUETOOTH)) {
                         cmd.arg[0] = 1;
                     }
