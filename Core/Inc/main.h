@@ -92,9 +92,9 @@ void Error_Handler(void);
 /* 2026-08-24 新增：三个实体模式按键（借鉴优化版工程，引脚不冲突）
  *   PD0 = 按键1 → 模式1 普通避障
  *   PD1 = 按键2 → 模式2 融合避障
- *   PD2 = 按键3 → 模式3 蓝牙遥控
+ *   PD3 = 按键3 → 模式3 蓝牙遥控
  * 硬件接法：按键一端接对应引脚、另一端接 GND；软件内部上拉，按下=低电平。
- * PD0~PD2 在 V2 引脚分配表中为空闲脚，与现有外设无冲突。 */
+ * PD0/PD1/PD3 在 V2 引脚分配表中为空闲脚，与现有外设无冲突。 */
 #define KEY_MODE1_Pin       GPIO_PIN_0
 #define KEY_MODE1_GPIO_Port GPIOD
 #define KEY_MODE2_Pin       GPIO_PIN_1
