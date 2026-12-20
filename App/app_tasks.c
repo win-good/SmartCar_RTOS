@@ -235,14 +235,14 @@ static uint8_t CalcAlertLevel(const SensorData_t *s, uint8_t moving)
  * @brief  轻微修偏：以 base 速度直行，同时向更宽一侧差速修正（±10）
  * @note   2026-12-20 起仅用于模式2 融合二级(≤50cm)差速避让；前向过近已改
  *         立定转向（见 PlanModeNormal），不再调用本函数。
- *         2026-08-30 修复：无效值(0xFFFF=无回波)改视为"最近"——旧逻辑把
- *         无效当最远，贴墙一侧读不到回波反被判为"该侧最宽"，车朝墙侧
- *         偏航直接撞墙（实测：右侧贴墙→往右偏）。现主动避开失联侧。
+ *         2026-12-20 修复方向反置：无效/超量程(>50cm 或 0xFFFF)改视为"开阔(=50)"，
+ *         旧版视为"最近(=0)"会把开阔侧误判为最近侧，导致左障反而左偏（撞障）。
+ *         现仅"确认近障的有效侧"触发修偏，方向朝另一侧（开阔/未知）避开。
  */
 static void PlanVeer(const SensorData_t *s, Decision_t *out, int16_t base)
 {
-    uint16_t dlc = (s->dist_left_cm  > DIST_VALID_MAX_CM) ? 0u : s->dist_left_cm;
-    uint16_t drc = (s->dist_right_cm > DIST_VALID_MAX_CM) ? 0u : s->dist_right_cm;
+    uint16_t dlc = (s->dist_left_cm  > DIST_VALID_MAX_CM) ? DIST_VALID_MAX_CM : s->dist_left_cm;
+    uint16_t drc = (s->dist_right_cm > DIST_VALID_MAX_CM) ? DIST_VALID_MAX_CM : s->dist_right_cm;
     if (drc >= dlc) {   /* 右侧更宽 → 左轮快右轮慢，向右偏 */
         out->target_speed_l = (int16_t)(base + 10);
         out->target_speed_r = (int16_t)(base - 10);
@@ -252,26 +252,25 @@ static void PlanVeer(const SensorData_t *s, Decision_t *out, int16_t base)
     }
 }
 
-/* ---------- 侧向超声波"条件式即时修偏"（2026-08-30 移植自 0.242 版，实测符合预期） ----------
- * 语义：仅当"某一侧过近(<TH_SIDE_CM)且对侧确实更宽"时差速修偏；
- *       一旦该侧距离恢复到范围外，条件不成立 → 调用方走直行分支——
- *       "出了范围就恢复直线"，无需任何时间状态机。
- * 返回值：1=已写入偏航速度（调用方应 return 防止被直行覆盖）；0=未修偏。
- * 2026-08-30 修复两处：①调用点漏 return 导致偏航被覆盖（修偏从未生效）；
- *               ②无效值 0xFFFF 改视为"最近"，贴墙失联侧主动避开、不再朝墙偏。 */
+/* ---------- 侧向超声波"条件式即时修偏" ----------
+ * 语义：仅当"某一侧确认过近(<TH_SIDE_CM 的有效读数)且对侧更宽"时差速修偏；
+ *       一旦该侧距离恢复到范围外，条件不成立 → 调用方走直行分支。
+ * 返回值：1=已写入偏航速度（调用方应 return）；0=未修偏。
+ * 2026-12-20 修复：无效/超量程视为"开阔(=DIST_VALID_MAX_CM)"而非"最近(=0)"。
+ *               旧钳位0使开阔侧被当最近侧，左障反而左偏；现朝开阔侧避开近障。 */
 static uint8_t ApplySideVeer(const SensorData_t *s, Decision_t *out)
 {
-    /* 无效值(0xFFFF)视为"最近"：贴墙侧读不到回波时主动避开（与 PlanVeer 一致，2026-08-30） */
-    uint16_t dl = (s->dist_left_cm  > DIST_VALID_MAX_CM) ? 0u : s->dist_left_cm;
-    uint16_t dr = (s->dist_right_cm > DIST_VALID_MAX_CM) ? 0u : s->dist_right_cm;
+    /* 无效/超量程(>50cm 或 0xFFFF)视为开阔：只有确认近障的有效侧才触发修偏 */
+    uint16_t dl = (s->dist_left_cm  > DIST_VALID_MAX_CM) ? DIST_VALID_MAX_CM : s->dist_left_cm;
+    uint16_t dr = (s->dist_right_cm > DIST_VALID_MAX_CM) ? DIST_VALID_MAX_CM : s->dist_right_cm;
 
-    /* 左侧过近且右比左宽 → 右偏 */
+    /* 左侧过近且右比左宽 → 右偏（左轮快右轮慢） */
     if ((dl <= TH_SIDE_CM) && (dr > dl)) {
         out->target_speed_l = (int16_t)(SPEED_CRUISE + 10);
         out->target_speed_r = (int16_t)(SPEED_CRUISE - 10);
         return 1;
     }
-    /* 右侧过近且左比右宽 → 左偏 */
+    /* 右侧过近且左比右宽 → 左偏（右轮快左轮慢） */
     if ((dr <= TH_SIDE_CM) && (dl > dr)) {
         out->target_speed_l = (int16_t)(SPEED_CRUISE - 10);
         out->target_speed_r = (int16_t)(SPEED_CRUISE + 10);
