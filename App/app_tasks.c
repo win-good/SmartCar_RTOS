@@ -3,18 +3,18 @@
  * @file    app_tasks.c
  * @brief   毕设智能小车 FreeRTOS 任务框架 —— 七个任务的实现
  *
- * 【2026-08-28 四级预警定稿】（高级覆盖低级，声光显示互斥只显最高级）：
- *   一级预警 ：前超声波<1m 或 视觉识别到目标(人体/车辆) 或 雷达目标(1.5m,3m]
+ * 【2026-12-20 按《距离/动作判断表格》修订】（高级覆盖低级，声光显示互斥只显最高级）：
+ *   一级预警 ：前超声波<50cm 或 视觉识别到目标(人体/车辆) 或 雷达目标(50cm,300cm]
  *              → 减速；【绿灯，蜂鸣器静音】
- *   二级预警 ：前超声波<30cm 或 左/右/后超声波<20cm 或 雷达距离≤1.5m
+ *   二级预警 ：左/右/后超声波<20cm 或 雷达距离≤50cm
  *              （雷达+视觉共同确认也走此档）→ 转向避让；黄灯；3kHz 50ms 间歇
- *   三级预警 ：任一红外触发(左/右电位器均调至约10cm) → 黄灯(与二级共用)；
- *              2.5kHz 滴答变调(频率/间歇与二级不同)；自动转向/死胡同掉头
- *   四级警报 ：任一超声波<3cm 或 烟雾超阈值 → 红灯 + 4kHz 长鸣 +
- *              任何模式速度强制清零
- * 职责划分：四路超声波全部联动——前=1/2/4级，左/右/后=2级(<20cm)/4级(<3cm)，
- *          并参与转向选向与死胡同掉头；红外只反馈三级；
- *          雷达/视觉=一级与二级（视觉目标或雷达(0.3m,3m]→一级；雷达≤0.3m→二级）。
+ *   三级预警 ：任一红外触发(左/右电位器均调至约10cm) 或 前超声波<10cm
+ *              → 黄灯(与二级共用)；2.5kHz 滴答变调；红外立定转向/前向立定转向
+ *   四级警报 ：前超声波<3cm 或 后超声波<5cm 或 烟雾超阈值(ADC≥2000)
+ *              → 红灯 + 4kHz 长鸣 + 任何模式速度强制清零
+ * 职责划分：前超声=1/3/4级；左/右=2级(<20cm)；后=2级(<20cm)/4级(<5cm)；
+ *          红外只反馈三级；前向立定转向(前<10cm)兼顾死胡同掉头(独立掉头判定已删)；
+ *          雷达/视觉=一级与二级（视觉目标或雷达(50cm,300cm]→一级；雷达≤50cm→二级）。
  * 距离"无效值"约定：HC-SR04 超量程/无回波返回 0xFFFF，凡参与分级比较必须
  *          先判 d<=DIST_VALID_MAX_CM，避免把无效值当 0cm 误触发四级。
  *
@@ -57,27 +57,26 @@
 /* ============================ 私有定义 ============================ */
 #define DIST_VALID_MAX_CM   50u   /* 有效上限50cm：HC-SR04可靠2-50cm,硬件极限约60cm */
 
-/* 预警阈值（cm，2026-08-28 四级预警定稿） */
+/* 预警阈值（cm，2026-12-20 按《距离判断表格》修订） */
 #define TH_WARN_CM          50u   /* 一级：前超声波 <50cm → 减速            */
-#define TH_ALARM_CM         30u   /* 二级：前超声波 <30cm → 转向避让        */
-#define TH_SIDE_CM          20u   /* 二级：左/右/后超声波 <20cm → 转向避让  */
-#define TH_CRITICAL_CM       3u   /* 四级：任一超声波(含后) <3cm → 强制制动 */
-/* 三级由红外二值触发（硬件电位器定距：左右均约10cm），无软件阈值 */
-#define TH_DEADEND_CM       20u   /* 死胡同判定：左/右/后均 <20cm → 掉头   */
-/* 三级由红外二值触发（左右电位器均调至约 10cm），无软件阈值——上一行旧注释已删 */
+#define TH_ALARM_CM         10u   /* 三级：前超声波 <10cm → 前向立定转向(兼顾掉头) */
+#define TH_SIDE_CM          20u   /* 二级：左/右/后超声波 <20cm → 侧向修偏/禁倒车 */
+#define TH_CRITICAL_CM       3u   /* 四级：前超声波 <3cm → 强制制动           */
+#define TH_BACK_CRITICAL_CM  5u   /* 四级：后超声波 <5cm → 强制制动           */
+/* 三级另由红外二值触发（硬件电位器定距：左右均约10cm），无软件阈值；
+ * 死胡同独立判定已删除（2026-12-20），由前向立定转向兼顾掉头 */
 
-/* 行为调试时间宏（2026-08-29 引出，单位 ms；侧向修偏已改为条件式，无需时间宏） */
-#define IR_TURN_HOLD_MS     400u  /* 红外触发反向转向后，即使红外已清除也至少
-                                   * 保持转向这么久再恢复直行——避免"一解除就
-                                   * 回直"导致贴着障碍物/墙壁走 */
-/* 侧向修正改为 0.242 版"条件式即时修偏"（无时间状态机），对应宏已删除 */
-#define IR_TURN_MAX_MS      1500u /* 单次红外反向转向的最长时间（硬上限）：即使
-                                   * 红外一直触发，到点也强制恢复直行——防止卡角
-                                   * 时原地自转四五秒出不来 */
+/* 行为调试时间宏（单位 ms；侧向修偏为条件式，无需时间宏） */
+#define IR_TURN_HOLD_MS     500u  /* 红外触发侧"清除后"仍保持转向的时长（从清除时刻
+                                   * 起算，2026-12-20 由400提至500并修复起算点）——
+                                   * 避免"一解除就回直"导致贴着障碍物/墙壁走 */
+/* 侧向修正为 0.242 版"条件式即时修偏"（无时间状态机），对应宏已删除 */
+#define IR_TURN_MAX_MS      1500u /* 单次红外反向转向的最长时间（硬上限，从转向开始
+                                   * 起算）：即使红外一直触发，到点也强制逃逸直行 */
 
-/* 雷达/视觉参数（2026-08-28 启用） */
-#define TH_RADAR_LVL1_CM    300u  /* 一级：雷达目标 ∈ (0.3m,3m]              */
-#define TH_RADAR_LVL2_CM     30u  /* 二级：雷达距离 ≤0.3m（含雷达+视觉确认） */
+/* 雷达/视觉参数（2026-12-20 按《距离判断表格》修订 L2 门限） */
+#define TH_RADAR_LVL1_CM    300u  /* 一级：雷达目标 ∈ (50cm,300cm]           */
+#define TH_RADAR_LVL2_CM     50u  /* 二级：雷达距离 ≤50cm（含雷达+视觉确认） */
 #define RADAR_MAX_CM        600u  /* LD2450 量程约 6m，超此值视为无效        */
 #define RADAR_TIMEOUT_MS    800u  /* 超过该时长无雷达上报 → 目标视为离开     */
 #define VIS_TIMEOUT_MS      800u  /* 视觉目标记忆时长（目标走出画面后渐消）   */
@@ -181,37 +180,35 @@ static uint8_t DistNear(uint16_t d, uint16_t th)
 }
 
 /**
- * @brief  四级预警计算（2026-08-28 定稿，只返回当前最高级，显示层互斥）
- *   四级：任一超声波<3cm 或 气体超标 → 红灯长鸣+强制制动
- *   三级：任一红外触发（左右均约10cm）→ 黄灯滴答+自动转向
- *   二级：前超声波<30cm 或 左/右/后<20cm 或 雷达≤1.5m → 转向避让
- *   一级：前超声波<1m 或 视觉识别到目标 或 雷达目标∈(1.5m,3m] → 减速
+ * @brief  四级预警计算（2026-12-20 按《距离判断表格》修订，只返回当前最高级）
+ *   四级：前超声波<3cm 或 后超声波<5cm 或 气体超标 → 红灯长鸣+强制制动
+ *   三级：任一红外触发 或 前超声波<10cm(前向立定转向) → 黄灯滴答+立定转向
+ *   二级：左/右/后<20cm 或 雷达≤50cm → 转向避让
+ *   一级：前超声波<50cm 或 视觉识别到目标 或 雷达∈(50cm,300cm] → 减速
  */
 static uint8_t CalcAlertLevel(const SensorData_t *s, uint8_t moving)
 {
-    /* 2026-08-29：静止状态超声波/红外/雷达/视觉一律不参与预警（方便调试）；
+    /* 静止状态超声波/红外/雷达/视觉一律不参与预警（方便调试）；
      * 气体超标独立于运动状态，静止时仍报四级（安全项）。 */
     if (!moving) {
         return (uint8_t)((s->mq2_ok == 0u) ? ALERT_LEVEL4 : ALERT_NONE);
     }
 
-    /* --- 四级警报：任一超声波 <3cm 或 烟雾超阈值 --- */
+    /* --- 四级警报：前<3cm / 后<5cm / 烟雾超阈值（左/右不再参与四级） --- */
     if (DistNear(s->dist_front_cm, TH_CRITICAL_CM) ||
-        DistNear(s->dist_left_cm,  TH_CRITICAL_CM) ||
-        DistNear(s->dist_right_cm, TH_CRITICAL_CM) ||
-        DistNear(s->dist_back_cm,  TH_CRITICAL_CM) ||
+        DistNear(s->dist_back_cm,  TH_BACK_CRITICAL_CM) ||
         (s->mq2_ok == 0u)) {
         return ALERT_LEVEL4;
     }
 
-    /* --- 三级：任一红外触发（仅红外反馈三级，不参与更高等级判定） --- */
-    if ((s->ir_left == 0u) || (s->ir_right == 0u)) {
+    /* --- 三级：任一红外触发 或 前超声波<10cm（前向立定转向） --- */
+    if ((s->ir_left == 0u) || (s->ir_right == 0u) ||
+        DistNear(s->dist_front_cm, TH_ALARM_CM)) {
         return ALERT_LEVEL3;
     }
 
-    /* --- 二级：前<30cm / 侧、后<20cm / 雷达≤1.5m（雷达+视觉共同确认同档） --- */
-    if (DistNear(s->dist_front_cm, TH_ALARM_CM) ||
-        DistNear(s->dist_left_cm,  TH_SIDE_CM) ||
+    /* --- 二级：侧/后<20cm / 雷达≤50cm（雷达+视觉共同确认同档） --- */
+    if (DistNear(s->dist_left_cm,  TH_SIDE_CM) ||
         DistNear(s->dist_right_cm, TH_SIDE_CM) ||
         DistNear(s->dist_back_cm,  TH_SIDE_CM)) {
         return ALERT_LEVEL2;
@@ -220,7 +217,7 @@ static uint8_t CalcAlertLevel(const SensorData_t *s, uint8_t moving)
         return ALERT_LEVEL2;
     }
 
-    /* --- 一级：前<50cm / 视觉目标 / 雷达∈(0.3m,3m] --- */
+    /* --- 一级：前<50cm / 视觉目标 / 雷达∈(50cm,300cm] --- */
     if (DistNear(s->dist_front_cm, TH_WARN_CM)) {
         return ALERT_LEVEL1;
     }
@@ -236,9 +233,8 @@ static uint8_t CalcAlertLevel(const SensorData_t *s, uint8_t moving)
 /* ============================ 运动规划 ============================ */
 /**
  * @brief  轻微修偏：以 base 速度直行，同时向更宽一侧差速修正（±10）
- * @note   2026-08-29 回退至上一代行为：前/侧超声波过近时只做小幅修正，
- *         不再原地差速转圈（旧版会一直转到前方脱离阈值，实测转圈时间过长）。
- *         真正的"原地转向"统一交给红外触发（见决策任务三级逻辑）。
+ * @note   2026-12-20 起仅用于模式2 融合二级(≤50cm)差速避让；前向过近已改
+ *         立定转向（见 PlanModeNormal），不再调用本函数。
  *         2026-08-30 修复：无效值(0xFFFF=无回波)改视为"最近"——旧逻辑把
  *         无效当最远，贴墙一侧读不到回波反被判为"该侧最宽"，车朝墙侧
  *         偏航直接撞墙（实测：右侧贴墙→往右偏）。现主动避开失联侧。
@@ -313,24 +309,23 @@ static void ApplyYawCorrection(int16_t base, Decision_t *out)
 }
 
 /**
- * @brief  模式1：普通避障运动规划（2026-08-28 四路超声波全部联动）
+ * @brief  模式1：普通避障运动规划（2026-12-20 按《动作逻辑表格》修订）
+ * @note   前向差速修偏已删除，改为前向立定转向（前<10cm 原地右旋），
+ *         条件保持式：前≥10cm 即恢复直行；该立定转向兼顾死胡同掉头。
  */
 static void PlanModeNormal(const SensorData_t *s, Decision_t *out)
 {
     uint16_t df = s->dist_front_cm;
 
-    /* 死胡同掉头：左/右/后均 <20cm → 原地掉头（2026-08-29 从三级迁至此） */
-    if (DistNear(s->dist_left_cm, TH_DEADEND_CM) &&
-        DistNear(s->dist_right_cm, TH_DEADEND_CM) &&
-        DistNear(s->dist_back_cm,  TH_DEADEND_CM)) {
-        out->target_speed_l =  SPEED_UTURN; out->target_speed_r = -SPEED_UTURN; return;
+    /* 三级：前 <10cm → 前向立定转向（原地右旋，兼顾死胡同掉头）。
+     * 条件保持式：旋转中前距随角度变化，前≥10cm 条件不成立即恢复直行。 */
+    if (DistNear(df, TH_ALARM_CM)) {
+        out->target_speed_l =  SPEED_UTURN;
+        out->target_speed_r = -SPEED_UTURN;
+        return;
     }
 
-    /* 二级：前 <30cm → 向更宽一侧轻微修偏（2026-08-29 回退：不再原地转圈，
-     * 原地转向统一由红外触发，见决策任务三级逻辑） */
-    if (DistNear(df, TH_ALARM_CM)) { PlanVeer(s, out, SPEED_CRUISE); return; }
-
-    /* 二级联动：左/右侧 <20cm → 条件式即时修偏（2026-08-30 移植 0.242）。
+    /* 二级联动：左/右侧 <20cm → 条件式即时修偏。
      * 命中后必须 return：否则后续直行分支会把偏航速度覆盖掉（旧 BUG）；
      * 出范围后条件不成立，自动恢复直行分支。 */
     if (ApplySideVeer(s, out)) return;
@@ -343,18 +338,26 @@ static void PlanModeNormal(const SensorData_t *s, Decision_t *out)
         ApplyYawCorrection(SPEED_CRUISE, out); return;
     }
 
-    /* 2026-08-29 修订：三模式直行速度统一为遥控巡航档（低速档低于部分电机启动阈值） */
+    /* 三模式直行速度统一为遥控巡航档（低速档低于部分电机启动阈值） */
     ApplyYawCorrection(SPEED_CRUISE, out);
 }
 
 /**
- * @brief  模式2：毫米波雷达+视觉融合优先，无效回退模式1（2026-08-28）
+ * @brief  模式2：毫米波雷达+视觉融合优先，无效回退模式1（2026-12-20 修订门限）
  */
 static void PlanModeFusion(const SensorData_t *s, Decision_t *out)
 {
     if (s->fusion_valid) {
-        if (s->fusion_dist_cm <= TH_ALARM_CM)       { PlanVeer(s, out, SPEED_CRUISE); return; }
-        if (s->fusion_dist_cm <= TH_RADAR_LVL1_CM)  { ApplyYawCorrection(SPEED_SLOW, out); return; } /* (0.3m,3m] 减速 */
+        /* 融合 <10cm → 前向立定转向（与模式1 前向立定同档同动作） */
+        if (s->fusion_dist_cm <= TH_ALARM_CM) {
+            out->target_speed_l =  SPEED_UTURN;
+            out->target_speed_r = -SPEED_UTURN;
+            return;
+        }
+        /* 融合 ≤50cm（雷达二级门限）→ 差速修偏避让 */
+        if (s->fusion_dist_cm <= TH_RADAR_LVL2_CM) { PlanVeer(s, out, SPEED_CRUISE); return; }
+        /* 融合 ≤300cm → 减速直行 */
+        if (s->fusion_dist_cm <= TH_RADAR_LVL1_CM) { ApplyYawCorrection(SPEED_SLOW, out); return; }
     }
     PlanModeNormal(s, out);
 }
@@ -464,19 +467,21 @@ void TaskDecision_Start(void *argument)
      *          且单次转向有 IR_TURN_MAX_MS 硬上限（卡角也不会一直自转）。
      * ir_st：0=直行  1=右转向(左触发)  2=左转向(右触发) */
     uint8_t  ir_st        = 0u;
-    uint32_t ir_turn_tk   = 0u;    /* 本次转向开始的 tick（保持窗口与硬上限共用） */
+    uint32_t ir_turn_tk   = 0u;    /* 本次转向开始的 tick（仅硬上限 IR_TURN_MAX_MS 起算） */
     uint8_t  ir_both      = 0u;    /* 双触发后退脱困状态（保持到两侧都清空） */
     uint8_t  ir_esc_side  = 0u;    /* 卡角逃逸时的原触发侧（1=左 2=右） */
+    uint8_t  ir_hold      = 0u;    /* 1=触发侧已清除，进入"清除后保持"计时 */
+    uint32_t ir_clear_tk  = 0u;    /* 触发侧清除时刻（清除后保持窗口 IR_TURN_HOLD_MS 起算点） */
     /* 模式切换语义宏：自主模式(1/2)=自动巡航前进；模式3(遥控)=立即停止静止。
      * 切换时完整复位转向/修偏状态机与航向基准，杜绝"上一模式残留状态带进新模式"。 */
     #define ENTER_AUTO_MODE(m) do { g_decision.mode = (m); g_decision.rc_active = 0u; \
         g_decision.rc_speed_l = 0; g_decision.rc_speed_r = 0; \
-        ir_st = 0u; ir_both = 0u; ir_esc_side = 0u; \
+        ir_st = 0u; ir_both = 0u; ir_esc_side = 0u; ir_hold = 0u; \
         MPU6050_ResetYaw(); } while (0)
     #define ENTER_REMOTE_MODE() do { g_decision.mode = MODE_BLUETOOTH; g_decision.rc_active = 0u; \
         g_decision.rc_speed_l = 0; g_decision.rc_speed_r = 0; \
         g_decision.target_speed_l = 0; g_decision.target_speed_r = 0; \
-        ir_st = 0u; ir_both = 0u; ir_esc_side = 0u; \
+        ir_st = 0u; ir_both = 0u; ir_esc_side = 0u; ir_hold = 0u; \
         MPU6050_ResetYaw(); } while (0)
 
     for (;;) {
@@ -548,9 +553,11 @@ void TaskDecision_Start(void *argument)
          * 保证静止→运动的第一个周期传感器就已参与 */
         g_decision.alert_level = CalcAlertLevel(&snap, prev_moving);
 
-        /* 模式2 融合叠加（只升不降） */
+        /* 模式2 融合叠加（只升不降，2026-12-20 门限同步：<10→L3、≤50→L2、≤300→L1） */
         if ((g_decision.mode == MODE_FUSION) && (snap.fusion_valid)) {
-            if ((snap.fusion_dist_cm <= TH_ALARM_CM) && (g_decision.alert_level < ALERT_LEVEL2))
+            if ((snap.fusion_dist_cm <= TH_ALARM_CM) && (g_decision.alert_level < ALERT_LEVEL3))
+                g_decision.alert_level = ALERT_LEVEL3;
+            else if ((snap.fusion_dist_cm <= TH_RADAR_LVL2_CM) && (g_decision.alert_level < ALERT_LEVEL2))
                 g_decision.alert_level = ALERT_LEVEL2;
             else if ((snap.fusion_dist_cm <= TH_RADAR_LVL1_CM) && (g_decision.alert_level < ALERT_LEVEL1))
                 g_decision.alert_level = ALERT_LEVEL1;
@@ -569,17 +576,15 @@ void TaskDecision_Start(void *argument)
         default: g_decision.mode = MODE_NORMAL; break;
         }
 
-        /* ---------- 5. 红外反向转向状态机（2026-08-29 v2：防换向 + 硬上限 + 卡角逃逸） ----------
+        /* ---------- 5. 红外反向转向状态机（v3：防换向 + 硬上限 + 卡角逃逸 + 清除后保持） ----------
          * 基本行为：运动中左红外触发→原地右转，右红外触发→原地左转；
-         *          双触发→后退脱困（退到两侧都清空为止）；死胡同→原地掉头。
+         *          双触发→后退脱困（退到两侧都清空为止）。
          * v1 缺陷：转向途中左右红外交替触发会中途换向、来回摆动永远转不完，
          *          红外一直触发时无时间上限 → 原地自转四五秒。
-         * v2 修复：
-         *   (1) 转向中锁定方向：只看触发侧红外是否清除，忽略对侧（防换向）；
-         *   (2) 红外清除后仍保持转向 IR_TURN_HOLD_MS（防贴墙）才恢复直行；
-         *   (3) 红外一直触发超过 IR_TURN_MAX_MS → 进入卡角逃逸：直行并忽略该侧
-         *       红外直到它清除（前方碰撞由超声波侧偏/四级制动兜底）；
-         *   (4) 静止状态整体复位，不干扰调试。
+         * v2 修复：(1) 转向中锁定方向只看触发侧（防换向）；(3) 超硬上限卡角逃逸；
+         *          (4) 静止整体复位。
+         * v3 修复（2026-12-20）：(2) 清除后保持 IR_TURN_HOLD_MS=500ms 改从"清除时刻"
+         *          ir_clear_tk 起算（旧版从转向开始起算，实物清除时窗口已到期→保持失效）。
          * ir_st：0=直行  1=右转(左触发)  2=左转(右触发)  3=卡角逃逸直行 */
         {
             uint8_t il = (snap.ir_left  == 0u) ? 1u : 0u;   /* 1=左红外有障碍 */
@@ -588,7 +593,7 @@ void TaskDecision_Start(void *argument)
 
             if (!cur_moving) {
                 /* 静止：转向状态机整体复位（调试免打扰） */
-                ir_st = 0u; ir_both = 0u; ir_esc_side = 0u;
+                ir_st = 0u; ir_both = 0u; ir_esc_side = 0u; ir_hold = 0u;
             } else if (ir_both) {
                 /* 双触发后退脱困中：保持后退直到两侧红外都清空 */
                 if (!(il && ir)) ir_both = 0u;      /* 已脱困 → 下一周期重新检测 */
@@ -599,20 +604,26 @@ void TaskDecision_Start(void *argument)
             } else if (ir_st == 3u) {
                 /* 卡角逃逸：直行，忽略原触发侧红外，该侧清除后恢复检测 */
                 uint8_t side_gone = (ir_esc_side == 1u) ? (il == 0u) : (ir == 0u);
-                if (side_gone) { ir_st = 0u; ir_esc_side = 0u; }
+                if (side_gone) { ir_st = 0u; ir_esc_side = 0u; ir_hold = 0u; }
             } else if (ir_st != 0u) {
                 /* 转向中：只看触发侧是否清除，忽略对侧触发（防换向摆动） */
                 uint8_t  still = (ir_st == 1u) ? il : ir;
                 uint32_t tk = osKernelGetTickCount();
                 if (still) {
-                    /* 触发侧仍有障碍：未超硬上限继续转，超了进入卡角逃逸 */
+                    /* 触发侧仍有障碍：取消清除后保持计时；超硬上限进入卡角逃逸 */
+                    ir_hold = 0u;
                     if ((tk - ir_turn_tk) >= IR_TURN_MAX_MS) {
                         ir_esc_side = ir_st;        /* 记住是哪侧触发的 */
                         ir_st = 3u;                 /* 强制直行逃逸 */
+                        ir_hold = 0u;
                     }
                 } else {
-                    /* 触发侧已清除：保持窗口内继续转，窗口到期恢复直行（防贴墙） */
-                    if ((tk - ir_turn_tk) >= IR_TURN_HOLD_MS) ir_st = 0u;
+                    /* 触发侧已清除：从"清除时刻"起保持 IR_TURN_HOLD_MS 再恢复直行。
+                     * 【2026-12-20 修复】旧版从转向开始 ir_turn_tk 起算保持窗口，
+                     * 实物红外触发常超过保持时长才清除，清除瞬间窗口已到期→立即回直，
+                     * "清除后保持"从未生效。现改为记录清除时刻 ir_clear_tk 单独计时。 */
+                    if (!ir_hold) { ir_hold = 1u; ir_clear_tk = tk; }
+                    if ((tk - ir_clear_tk) >= IR_TURN_HOLD_MS) { ir_st = 0u; ir_hold = 0u; }
                 }
             } else if (il && ir) {
                 /* 新双触发：前方贴死 → 后退脱困 */
@@ -620,9 +631,9 @@ void TaskDecision_Start(void *argument)
                 g_decision.target_speed_l = -SPEED_SLOW;
                 g_decision.target_speed_r = -SPEED_SLOW;
             } else if (il) {
-                ir_st = 1u; ir_turn_tk = osKernelGetTickCount();   /* 左触发 → 原地右转 */
+                ir_st = 1u; ir_turn_tk = osKernelGetTickCount(); ir_hold = 0u;   /* 左触发 → 原地右转 */
             } else if (ir) {
-                ir_st = 2u; ir_turn_tk = osKernelGetTickCount();   /* 右触发 → 原地左转 */
+                ir_st = 2u; ir_turn_tk = osKernelGetTickCount(); ir_hold = 0u;   /* 右触发 → 原地左转 */
             }
 
             /* 转向速度输出（ir_st=1/2 时覆盖模式规划的直行速度） */
@@ -633,15 +644,7 @@ void TaskDecision_Start(void *argument)
                 g_decision.target_speed_l = -SPEED_TURN;
                 g_decision.target_speed_r =  SPEED_TURN;
             }
-
-            /* 死胡同：运动中左/右/后均 <20cm → 原地掉头（最高优先，覆盖红外转向） */
-            if (cur_moving &&
-                DistNear(snap.dist_left_cm,  TH_DEADEND_CM) &&
-                DistNear(snap.dist_right_cm, TH_DEADEND_CM) &&
-                DistNear(snap.dist_back_cm,  TH_DEADEND_CM)) {
-                g_decision.target_speed_l =  SPEED_UTURN;
-                g_decision.target_speed_r = -SPEED_UTURN;
-            }
+            /* 死胡同独立掉头判定已删除（2026-12-20）：由前向立定转向兼顾掉头 */
 
             /* ---------- 5.1 moving 标志同步（静止屏蔽用） ---------- */
             cur_moving = (g_decision.target_speed_l != 0) || (g_decision.target_speed_r != 0);
@@ -1086,16 +1089,14 @@ void TaskDisplay_Start(void *argument)
             uint8_t mv = g_decision.moving;  /* 2026-08-29：静止不显示触发源（气体四级除外） */
             if (mv && (DistNear(g_sensor.dist_front_cm, TH_WARN_CM) || g_sensor.vis_target_seen ||
                 (g_sensor.radar_present && (g_sensor.radar_dist_cm <= TH_RADAR_LVL1_CM)))) strcat(l3, "1 ");
-            if (mv && (DistNear(g_sensor.dist_front_cm, TH_ALARM_CM) ||
-                DistNear(g_sensor.dist_left_cm,  TH_SIDE_CM)  ||
+            if (mv && (DistNear(g_sensor.dist_left_cm,  TH_SIDE_CM)  ||
                 DistNear(g_sensor.dist_right_cm, TH_SIDE_CM)  ||
                 DistNear(g_sensor.dist_back_cm,  TH_SIDE_CM)  ||
                 (g_sensor.radar_present && (g_sensor.radar_dist_cm <= TH_RADAR_LVL2_CM)))) strcat(l3, "2 ");
-            if (mv && ((g_sensor.ir_left == 0u) || (g_sensor.ir_right == 0u))) strcat(l3, "3 ");
+            if (mv && ((g_sensor.ir_left == 0u) || (g_sensor.ir_right == 0u) ||
+                DistNear(g_sensor.dist_front_cm, TH_ALARM_CM))) strcat(l3, "3 ");
             if ((mv && (DistNear(g_sensor.dist_front_cm, TH_CRITICAL_CM) ||
-                DistNear(g_sensor.dist_left_cm,  TH_CRITICAL_CM) ||
-                DistNear(g_sensor.dist_right_cm, TH_CRITICAL_CM) ||
-                DistNear(g_sensor.dist_back_cm,  TH_CRITICAL_CM))) ||
+                DistNear(g_sensor.dist_back_cm,  TH_BACK_CRITICAL_CM))) ||
                 (g_sensor.mq2_ok == 0u)) strcat(l3, "4 ");
             snprintf(buf, sizeof(buf), "ALARM:%-13s", (l3[0] ? l3 : "--"));
             OLED_ShowString(0, 48, "                     ", OLED_6X8);
