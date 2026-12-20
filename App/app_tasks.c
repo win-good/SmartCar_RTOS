@@ -323,7 +323,7 @@ static void PlanModeNormal(const SensorData_t *s, Decision_t *out)
 }
 
 /**
- * @brief  模式2：融合仅用于"极近立定"与预警分级，运动逻辑与模式1 完全对齐
+ * @brief  模式2（智能避障）：融合仅用于"极近立定"与预警分级，运动逻辑与模式1 完全对齐
  * @note   2026-12-20 对齐修订：旧版融合(50,300]减速直行 / ≤50 PlanVeer 会跳过
  *         侧向修偏，导致"模式2 侧向差速无反应"；现除融合≤10cm 立定外，
  *         其余一律走 PlanModeNormal（前向滞回 + 侧向±15 + 巡航50）。
@@ -543,7 +543,7 @@ void TaskDecision_Start(void *argument)
          * 保证静止→运动的第一个周期传感器就已参与 */
         g_decision.alert_level = CalcAlertLevel(&snap, prev_moving);
 
-        /* 模式2 融合叠加（只升不降，2026-12-20 门限同步：<10→L3、≤50→L2、≤300→L1） */
+        /* 模式2(智能避障) 融合叠加（只升不降，2026-12-20 门限同步：≤10→L3、≤50→L2、≤300→L1） */
         if ((g_decision.mode == MODE_FUSION) && (snap.fusion_valid)) {
             if ((snap.fusion_dist_cm <= TH_ALARM_CM) && (g_decision.alert_level < ALERT_LEVEL3))
                 g_decision.alert_level = ALERT_LEVEL3;
@@ -705,7 +705,7 @@ void TaskMotor_Start(void *argument)
 /* ============================ 任务4：蓝牙通信（协议解析） ============================ */
 /**
  * 手机串口助手发送内容与功能对照（JDY-31，9600 N81，发送不带回车也可）：
- *   MA → 切换模式1（普通避障）   MB → 切换模式2（融合避障）
+ *   MA → 切换模式1（普通避障）   MB → 切换模式2（智能避障）
  *   MC → 切换模式3（蓝牙遥控）   TH → 查询温湿度（板端回传 T:xxC H:xx%）
  *   W  → 前进   S → 后退   A → 左转   D → 右转   U → 掉头   X → 停止
  */
