@@ -120,6 +120,14 @@ static uint8_t  s_k230_rx_byte;
 static uint8_t  s_k230_ring[96];              /* K230 视觉按行上报，单行很短 */
 static volatile uint16_t s_k230_rd = 0, s_k230_wr = 0;
 
+/* 2026-12-20 模式1 通信静默：模式1 下 F407 不读取 K230(USART3)/LD2450(USART6)。
+ * 中断不再存字节/续接接收（真正静默），任务侧 abort 接收并清缓冲与上报字段；
+ * 模式2/3 恢复正常通信。蓝牙 UART5 不受影响。 */
+static uint8_t CommSilent(void)
+{
+    return (g_decision.mode == MODE_NORMAL) ? 1u : 0u;
+}
+
 /* UART 接收完成回调（UART5/3/6 中断上下文，优先级 5 满足 FreeRTOS 要求） */
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
@@ -131,19 +139,23 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
         }
         HAL_UART_Receive_IT(&huart5, &s_bt_rx_byte, 1);   /* 续接下一字节 */
     } else if (huart->Instance == USART6) {    /* LD2450 雷达 256000 */
-        uint16_t next = (uint16_t)((s_radar_wr + 1u) & 0xFFu);
-        if (next != s_radar_rd) {
-            s_radar_ring[s_radar_wr] = s_radar_rx_byte;
-            s_radar_wr = next;
+        if (!CommSilent()) {                   /* 模式1 静默：不存不续接 */
+            uint16_t next = (uint16_t)((s_radar_wr + 1u) & 0xFFu);
+            if (next != s_radar_rd) {
+                s_radar_ring[s_radar_wr] = s_radar_rx_byte;
+                s_radar_wr = next;
+            }
+            HAL_UART_Receive_IT(&huart6, &s_radar_rx_byte, 1);
         }
-        HAL_UART_Receive_IT(&huart6, &s_radar_rx_byte, 1);
     } else if (huart->Instance == USART3) {    /* K230 视觉 115200 */
-        uint16_t next = (uint16_t)((s_k230_wr + 1u) & 0x3Fu);
-        if (next != s_k230_rd) {
-            s_k230_ring[s_k230_wr] = s_k230_rx_byte;
-            s_k230_wr = next;
+        if (!CommSilent()) {                   /* 模式1 静默：不存不续接 */
+            uint16_t next = (uint16_t)((s_k230_wr + 1u) & 0x3Fu);
+            if (next != s_k230_rd) {
+                s_k230_ring[s_k230_wr] = s_k230_rx_byte;
+                s_k230_wr = next;
+            }
+            HAL_UART_Receive_IT(&huart3, &s_k230_rx_byte, 1);
         }
-        HAL_UART_Receive_IT(&huart3, &s_k230_rx_byte, 1);
     }
 }
 
@@ -230,50 +242,30 @@ static uint8_t CalcAlertLevel(const SensorData_t *s, uint8_t moving)
     return ALERT_NONE;
 }
 
-/* ============================ 运动规划 ============================ */
-/**
- * @brief  轻微修偏：以 base 速度直行，同时向更宽一侧差速修正（±10）
- * @note   2026-12-20 起仅用于模式2 融合二级(≤50cm)差速避让；前向过近已改
- *         立定转向（见 PlanModeNormal），不再调用本函数。
- *         2026-12-20 修复方向反置：无效/超量程(>50cm 或 0xFFFF)改视为"开阔(=50)"，
- *         旧版视为"最近(=0)"会把开阔侧误判为最近侧，导致左障反而左偏（撞障）。
- *         现仅"确认近障的有效侧"触发修偏，方向朝另一侧（开阔/未知）避开。
- */
-static void PlanVeer(const SensorData_t *s, Decision_t *out, int16_t base)
-{
-    uint16_t dlc = (s->dist_left_cm  > DIST_VALID_MAX_CM) ? DIST_VALID_MAX_CM : s->dist_left_cm;
-    uint16_t drc = (s->dist_right_cm > DIST_VALID_MAX_CM) ? DIST_VALID_MAX_CM : s->dist_right_cm;
-    if (drc >= dlc) {   /* 右侧更宽 → 左轮快右轮慢，向右偏 */
-        out->target_speed_l = (int16_t)(base + 10);
-        out->target_speed_r = (int16_t)(base - 10);
-    } else {            /* 左侧更宽 → 右轮快左轮慢，向左偏 */
-        out->target_speed_l = (int16_t)(base - 10);
-        out->target_speed_r = (int16_t)(base + 10);
-    }
-}
-
-/* ---------- 侧向超声波"条件式即时修偏" ----------
+/* ---------- 侧向超声波"条件式即时修偏"（2026-12-20 差速增量 ±15，模式1/2 共用） ----------
  * 语义：仅当"某一侧确认过近(<TH_SIDE_CM 的有效读数)且对侧更宽"时差速修偏；
  *       一旦该侧距离恢复到范围外，条件不成立 → 调用方走直行分支。
  * 返回值：1=已写入偏航速度（调用方应 return）；0=未修偏。
- * 2026-12-20 修复：无效/超量程视为"开阔(=DIST_VALID_MAX_CM)"而非"最近(=0)"。
- *               旧钳位0使开阔侧被当最近侧，左障反而左偏；现朝开阔侧避开近障。 */
+ * 无效/超量程(>50cm 或 0xFFFF)视为"开阔(=DIST_VALID_MAX_CM)"：只有确认近障的有效侧
+ * 才触发修偏、朝开阔侧避开（2026-12-20 修复旧钳位0导致的左障左偏反置）。
+ * 2026-12-20 增量由 ±10 提至 ±15（去陀螺仪后加大差速改善转弯半径）；
+ *           模式2 对齐模式1 后共用本函数，原 PlanVeer 已删除。 */
 static uint8_t ApplySideVeer(const SensorData_t *s, Decision_t *out)
 {
-    /* 无效/超量程(>50cm 或 0xFFFF)视为开阔：只有确认近障的有效侧才触发修偏 */
+    /* 无效/超量程视为开阔：只有确认近障的有效侧才触发修偏 */
     uint16_t dl = (s->dist_left_cm  > DIST_VALID_MAX_CM) ? DIST_VALID_MAX_CM : s->dist_left_cm;
     uint16_t dr = (s->dist_right_cm > DIST_VALID_MAX_CM) ? DIST_VALID_MAX_CM : s->dist_right_cm;
 
-    /* 左侧过近且右比左宽 → 右偏（左轮快右轮慢） */
+    /* 左侧过近且右比左宽 → 右偏（左轮快右轮慢，+15/-15） */
     if ((dl <= TH_SIDE_CM) && (dr > dl)) {
-        out->target_speed_l = (int16_t)(SPEED_CRUISE + 10);
-        out->target_speed_r = (int16_t)(SPEED_CRUISE - 10);
+        out->target_speed_l = (int16_t)(SPEED_CRUISE + 15);
+        out->target_speed_r = (int16_t)(SPEED_CRUISE - 15);
         return 1;
     }
-    /* 右侧过近且左比右宽 → 左偏（右轮快左轮慢） */
+    /* 右侧过近且左比右宽 → 左偏（右轮快左轮慢，-15/+15） */
     if ((dr <= TH_SIDE_CM) && (dl > dr)) {
-        out->target_speed_l = (int16_t)(SPEED_CRUISE - 10);
-        out->target_speed_r = (int16_t)(SPEED_CRUISE + 10);
+        out->target_speed_l = (int16_t)(SPEED_CRUISE - 15);
+        out->target_speed_r = (int16_t)(SPEED_CRUISE + 15);
         return 1;
     }
     /* 不满足条件：什么都不做，直行速度由后续分支写入 */
@@ -329,26 +321,21 @@ static void PlanModeNormal(const SensorData_t *s, Decision_t *out)
 }
 
 /**
- * @brief  模式2：毫米波雷达+视觉融合优先，无效回退模式1（2026-12-20 修订门限）
+ * @brief  模式2：融合仅用于"极近立定"与预警分级，运动逻辑与模式1 完全对齐
+ * @note   2026-12-20 对齐修订：旧版融合(50,300]减速直行 / ≤50 PlanVeer 会跳过
+ *         侧向修偏，导致"模式2 侧向差速无反应"；现除融合≤10cm 立定外，
+ *         其余一律走 PlanModeNormal（前向滞回 + 侧向±15 + 巡航50）。
+ *         雷达/视觉仍参与模式2 预警分级（见决策层融合叠加），不影响本对齐。
  */
 static void PlanModeFusion(const SensorData_t *s, Decision_t *out)
 {
-    if (s->fusion_valid) {
-        /* 融合 <10cm → 前向立定转向（与模式1 前向立定同档同动作） */
-        if (s->fusion_dist_cm <= TH_ALARM_CM) {
-            out->target_speed_l =  SPEED_UTURN;
-            out->target_speed_r = -SPEED_UTURN;
-            return;
-        }
-        /* 融合 ≤50cm（雷达二级门限）→ 差速修偏避让 */
-        if (s->fusion_dist_cm <= TH_RADAR_LVL2_CM) { PlanVeer(s, out, SPEED_CRUISE); return; }
-        /* 融合 ≤300cm → 减速直行（双轮同速，无陀螺仪纠偏） */
-        if (s->fusion_dist_cm <= TH_RADAR_LVL1_CM) {
-            out->target_speed_l = SPEED_SLOW;
-            out->target_speed_r = SPEED_SLOW;
-            return;
-        }
+    /* 融合 ≤10cm → 前向立定转向（与模式1 前向立定同档同动作） */
+    if (s->fusion_valid && (s->fusion_dist_cm <= TH_ALARM_CM)) {
+        out->target_speed_l =  SPEED_UTURN;
+        out->target_speed_r = -SPEED_UTURN;
+        return;
     }
+    /* 其余与模式1 同逻辑：前向滞回立定 + 侧向±15 修偏 + 巡航50 */
     PlanModeNormal(s, out);
 }
 
@@ -530,8 +517,15 @@ void TaskDecision_Start(void *argument)
             if ((now_tk - snap.radar_tick) >= RADAR_TIMEOUT_MS) snap.radar_present = 0u;
             /* 视觉：目标记忆 VIS_TIMEOUT_MS 后渐消（目标走出画面不永久挂警） */
             if ((now_tk - snap.vis_tick) >= VIS_TIMEOUT_MS)     snap.vis_target_seen = 0u;
-            /* 模式2 融合距离：雷达优先，雷达缺席用 K230 视觉上报距离兜底 */
-            if (snap.radar_present) {
+            /* 模式2 融合距离：雷达优先，雷达缺席用 K230 视觉上报距离兜底。
+             * 2026-12-20 模式1 通信静默：不读 K230/LD2450，雷达/视觉/融合一律置无效，
+             * 杜绝模式1 因识人亮绿灯或残留融合距离触发预警。 */
+            if (g_decision.mode == MODE_NORMAL) {
+                snap.radar_present   = 0u;
+                snap.vis_target_seen = 0u;
+                snap.fusion_valid    = 0u;
+                snap.fusion_dist_cm  = 0xFFFFu;
+            } else if (snap.radar_present) {
                 snap.fusion_dist_cm = snap.radar_dist_cm; snap.fusion_valid = 1u;
             } else if ((snap.vis_dist_cm <= RADAR_MAX_CM)) {
                 snap.fusion_dist_cm = snap.vis_dist_cm;   snap.fusion_valid = 1u;
@@ -831,10 +825,28 @@ void TaskK230_Start(void *argument)
     (void)argument;
     static char line[32];
     uint8_t len = 0u;
+    static uint8_t silent = 0u;    /* 模式1 静默态标志（2026-12-20） */
 
     HAL_UART_Receive_IT(&huart3, &s_k230_rx_byte, 1);   /* 启动中断接收 */
 
     for (;;) {
+        /* 模式1 静默：abort 接收、清环形缓冲/行缓冲/视觉上报；离开模式1 恢复接收 */
+        if (CommSilent()) {
+            if (!silent) {
+                silent = 1u;
+                HAL_UART_AbortReceive_IT(&huart3);
+                s_k230_rd = 0u; s_k230_wr = 0u;
+                len = 0u;
+                g_sensor.vis_target_seen = 0u;
+                g_sensor.vis_dist_cm     = 0xFFFFu;
+            }
+            osDelay(20);
+            continue;
+        }
+        if (silent) {
+            silent = 0u;
+            HAL_UART_Receive_IT(&huart3, &s_k230_rx_byte, 1);
+        }
         int c = K230_RingGet();
         if (c >= 0) {
             if ((c == '\r') || (c == '\n')) {
@@ -921,10 +933,27 @@ void TaskRadar_Start(void *argument)
     static uint8_t frame[24];           /* 3 目标 × 8 字节 */
     static RadarParseState_t st = RD_SYNC0;
     static uint8_t got = 0u;
+    static uint8_t silent = 0u;    /* 模式1 静默态标志（2026-12-20） */
 
     HAL_UART_Receive_IT(&huart6, &s_radar_rx_byte, 1);   /* 启动中断接收 */
 
     for (;;) {
+        /* 模式1 静默：abort 接收、清环形缓冲/帧状态/雷达上报；离开模式1 恢复接收 */
+        if (CommSilent()) {
+            if (!silent) {
+                silent = 1u;
+                HAL_UART_AbortReceive_IT(&huart6);
+                s_radar_rd = 0u; s_radar_wr = 0u;
+                st = RD_SYNC0; got = 0u;
+                g_sensor.radar_present = 0u;
+            }
+            osDelay(20);
+            continue;
+        }
+        if (silent) {
+            silent = 0u;
+            HAL_UART_Receive_IT(&huart6, &s_radar_rx_byte, 1);
+        }
         int c = Radar_RingGet();
         if (c < 0) { osDelay(5); continue; }
         uint8_t b = (uint8_t)c;

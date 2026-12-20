@@ -211,9 +211,21 @@ int32_t HCSR04_GetPulseUs(HCSR04_Index_t idx)
   return (int32_t)s_chan[idx].width_us;
 }
 
+/* 四路校准参数表（宏定义在 hcsr04.h，2026-12-20 引出）：先加偏移再乘增益 */
+static const int16_t  s_cal_offset_cm[HCSR04_NUM] = {
+    HCSR04_CAL_FRONT_OFFSET_CM, HCSR04_CAL_LEFT_OFFSET_CM,
+    HCSR04_CAL_RIGHT_OFFSET_CM, HCSR04_CAL_BACK_OFFSET_CM,
+};
+static const uint16_t s_cal_gain_pct[HCSR04_NUM] = {
+    HCSR04_CAL_FRONT_GAIN_PCT, HCSR04_CAL_LEFT_GAIN_PCT,
+    HCSR04_CAL_RIGHT_GAIN_PCT, HCSR04_CAL_BACK_GAIN_PCT,
+};
+
 /**
  * @brief  获取距离(cm)，声速 340m/s 往返：d(cm) = 脉宽us / 58
  * @retval 有效距离；无效/超量程返回 HCSR04_INVALID_CM(0xFFFF)
+ * @note   2026-12-20 增加仿射校准：cal = (raw + OFFSET) * GAIN / 100，
+ *         校准后仍超量程视为无效；负值钳 0（贴脸极近）。
  */
 uint16_t HCSR04_GetDistanceCm(HCSR04_Index_t idx)
 {
@@ -228,5 +240,17 @@ uint16_t HCSR04_GetDistanceCm(HCSR04_Index_t idx)
   {
     return HCSR04_INVALID_CM;
   }
-  return (uint16_t)cm;
+
+  /* 仿射校准：(原始 + 偏移) * 增益% ；int32 中间量防溢出 */
+  int32_t cal = ((int32_t)cm + (int32_t)s_cal_offset_cm[idx])
+                * (int32_t)s_cal_gain_pct[idx] / 100;
+  if (cal < 0)
+  {
+    cal = 0;
+  }
+  if (cal > (int32_t)HCSR04_MAX_RANGE_CM)
+  {
+    return HCSR04_INVALID_CM;
+  }
+  return (uint16_t)cal;
 }

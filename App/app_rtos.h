@@ -69,9 +69,9 @@ extern "C" {
 #define ALERT_LEVEL3     3u   /* 三级：红外触发 或 前<10cm，黄灯+滴答音+立定转向   */
 #define ALERT_LEVEL4     4u   /* 四级：前<3cm/后<5cm/气体超标，红灯长鸣强制制动     */
 
-/* 工程版本号/日期（唯一来源）：与工程目录后缀保持一致（当前 SmartCar_RTOS_4.2）。
+/* 工程版本号/日期（唯一来源）：与工程目录后缀保持一致（当前 SmartCar_RTOS_5.0）。
  * 工程版本变更只改这两个宏，开机 OLED 前 2 秒横幅自动同步显示，无需改显示代码。 */
-#define FW_VERSION_STR   "FW V4.2"
+#define FW_VERSION_STR   "FW V5.0"
 #define FW_DATE_STR      "2026-12-20"
 
 #define CMD_MAX_ARGS     4    /* 每条指令最多携带的参数个数                        */
