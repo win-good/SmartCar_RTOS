@@ -37,7 +37,7 @@
  * 可靠性（2026-08-24 新增）：TaskDisplay 每帧喂独立看门狗(20s 超时)并做 OLED
  *   I2C 自检（总线卡死自动恢复+重初始化），死机/花屏均可自愈。
  *
- * 直行保持：MPU6050 航向积分，直线段偏航 >3° 时差速修正 TB6612。
+ * 直行保持：双轮同速巡航（2026-12-20 去除 MPU 航向差速纠偏），左右轮静态配平 TRIM 补偿。
  ******************************************************************************
  */
 #include "app_rtos.h"
@@ -85,10 +85,10 @@
  * 调大=只报明显运动的目标（更抗误报）；调 0=完全不过滤（旧行为）。 */
 #define RADAR_MIN_SPEED_CMS  5u
 
-/* 直行航向修正：偏航超过该值(0.1°)开始差速修正（3° = 30） */
-#define YAW_CORRECT_TH_DEG10  30
-#define YAW_CORRECT_GAIN      5    /* 每 1° 偏航补偿 5% 差速 */
-#define YAW_CORRECT_MAX       20   /* 补偿上限 ±20% */
+/* 前向立定转向滞回退出门限：前>20cm 恢复直行（≤10 进入、10~20 保持，2026-12-20） */
+#define TH_PIVOT_EXIT_CM     20u
+/* 2026-12-20 去除陀螺仪航向差速纠偏（原 YAW_CORRECT_* 宏已删）：
+ * 安装不水平致 yaw 持续漂移、补偿不随障碍消失而撤销 → 圆周跑飞。 */
 
 /* 速度档（2026-08-28 统一归入 tb6612_motor.h「电机调试宏区」集中调参）：
  * 实车调速/配平只需改 tb6612_motor.h 里的 MOTOR_*_PCT，重编译即可。 */
@@ -280,45 +280,25 @@ static uint8_t ApplySideVeer(const SensorData_t *s, Decision_t *out)
     return 0;
 }
 
-/**
- * @brief  直线段航向修正：偏航 >3° 时差速补偿（直行纠偏，MPU6050）
- */
-static void ApplyYawCorrection(int16_t base, Decision_t *out)
-{
-    /* 2026-08-30 修复：MPU 未连接时旧代码直接 return，直行段速度永远=0，
-     * 表现为"切模式1不动、要给超声波刺激（进入分支）才走"。
-     * 现改为：无 MPU 时不修正，但 base 速度必须写入。 */
-    if (!g_sensor.mpu_ok) {
-        out->target_speed_l = base;
-        out->target_speed_r = base;
-        return;
-    }
-    int16_t yaw = g_sensor.yaw_deg10;
-    if (yaw > YAW_CORRECT_TH_DEG10 || yaw < -YAW_CORRECT_TH_DEG10) {
-        int16_t comp = (int16_t)((yaw / 10) * YAW_CORRECT_GAIN);
-        if (comp >  YAW_CORRECT_MAX) comp =  YAW_CORRECT_MAX;
-        if (comp < -YAW_CORRECT_MAX) comp = -YAW_CORRECT_MAX;
-        /* yaw>0=右偏 → 左轮减、右轮加，把车头拉回 */
-        out->target_speed_l = (int16_t)(base - comp);
-        out->target_speed_r = (int16_t)(base + comp);
-    } else {
-        out->target_speed_l = base;
-        out->target_speed_r = base;
-    }
-}
+/* 前向立定转向滞回锁存（2026-12-20）：≤10 进入、>20 退出、10~20 保持，
+ * 避免旋转中前距在门限附近抖动导致"转一下停一下"；模式切换时复位。 */
+static uint8_t s_front_pivot = 0u;
 
 /**
- * @brief  模式1：普通避障运动规划（2026-12-20 按《动作逻辑表格》修订）
- * @note   前向差速修偏已删除，改为前向立定转向（前<10cm 原地右旋），
- *         条件保持式：前≥10cm 即恢复直行；该立定转向兼顾死胡同掉头。
+ * @brief  模式1：普通避障运动规划（2026-12-20 修订：去陀螺仪纠偏 + 前向滞回）
+ * @note   前向立定转向：前≤10cm 进入原地右旋，前>20cm 退出恢复直行，
+ *         10~20cm 保持立定转向（滞回）；该立定转向兼顾死胡同掉头。
+ *         2026-12-20 去除 MPU 航向差速纠偏（安装不水平致 yaw 漂移、圆周跑飞），
+ *         直行段双轮同速；左右轮静态配平 TRIM 保留（见 TaskMotor）。
  */
 static void PlanModeNormal(const SensorData_t *s, Decision_t *out)
 {
     uint16_t df = s->dist_front_cm;
 
-    /* 三级：前 <10cm → 前向立定转向（原地右旋，兼顾死胡同掉头）。
-     * 条件保持式：旋转中前距随角度变化，前≥10cm 条件不成立即恢复直行。 */
-    if (DistNear(df, TH_ALARM_CM)) {
+    /* 前向立定转向滞回：≤10 置位、>20 清零、10~20 保持上一状态 */
+    if (df <= TH_ALARM_CM)          s_front_pivot = 1u;
+    else if (df > TH_PIVOT_EXIT_CM) s_front_pivot = 0u;
+    if (s_front_pivot) {
         out->target_speed_l =  SPEED_UTURN;
         out->target_speed_r = -SPEED_UTURN;
         return;
@@ -329,16 +309,23 @@ static void PlanModeNormal(const SensorData_t *s, Decision_t *out)
      * 出范围后条件不成立，自动恢复直行分支。 */
     if (ApplySideVeer(s, out)) return;
 
-    /* 一级：前 <50cm → 减速直行（带航向修正） */
-    if (DistNear(df, TH_WARN_CM)) { ApplyYawCorrection(SPEED_SLOW, out); return; }
+    /* 一级：前 <50cm → 减速直行（双轮同速，无陀螺仪纠偏） */
+    if (DistNear(df, TH_WARN_CM)) {
+        out->target_speed_l = SPEED_SLOW;
+        out->target_speed_r = SPEED_SLOW;
+        return;
+    }
 
     /* 后方联动：后 <20cm → 禁止倒车（巡航直行拉开距离，倒车保护） */
     if (DistNear(s->dist_back_cm, TH_SIDE_CM)) {
-        ApplyYawCorrection(SPEED_CRUISE, out); return;
+        out->target_speed_l = SPEED_CRUISE;
+        out->target_speed_r = SPEED_CRUISE;
+        return;
     }
 
     /* 三模式直行速度统一为遥控巡航档（低速档低于部分电机启动阈值） */
-    ApplyYawCorrection(SPEED_CRUISE, out);
+    out->target_speed_l = SPEED_CRUISE;
+    out->target_speed_r = SPEED_CRUISE;
 }
 
 /**
@@ -355,8 +342,12 @@ static void PlanModeFusion(const SensorData_t *s, Decision_t *out)
         }
         /* 融合 ≤50cm（雷达二级门限）→ 差速修偏避让 */
         if (s->fusion_dist_cm <= TH_RADAR_LVL2_CM) { PlanVeer(s, out, SPEED_CRUISE); return; }
-        /* 融合 ≤300cm → 减速直行 */
-        if (s->fusion_dist_cm <= TH_RADAR_LVL1_CM) { ApplyYawCorrection(SPEED_SLOW, out); return; }
+        /* 融合 ≤300cm → 减速直行（双轮同速，无陀螺仪纠偏） */
+        if (s->fusion_dist_cm <= TH_RADAR_LVL1_CM) {
+            out->target_speed_l = SPEED_SLOW;
+            out->target_speed_r = SPEED_SLOW;
+            return;
+        }
     }
     PlanModeNormal(s, out);
 }
@@ -394,9 +385,10 @@ void TaskSensor_Start(void *argument)
         g_sensor.mq2_raw = GasSensor_GetMQ2();
         g_sensor.mq2_ok  = (g_sensor.mq2_raw < GAS_MQ2_THRESHOLD) ? 1u : 0u;
 
-        /* 5. MPU6050 航向积分（2026-08-28 改异步初始化 + 失败自愈）：
+        /* 5. MPU6050 姿态采集（2026-08-28 改异步初始化 + 失败自愈）：
          *    - 未完成初始化时：每 500ms 重试一次 MPU6050_TaskInit()（内部先做
-         *      I2C1 总线自救再配置），成功前 mpu_ok=0，仅禁用航向修正，不影响其他功能；
+         *      I2C1 总线自救再配置），成功前 mpu_ok=0；2026-12-20 起 yaw 仅作遥测，
+         *      不再参与运动控制（去陀螺仪纠偏），MPU 异常不影响任何行驶功能；
          *    - 运行中连续失败 25 帧(≈0.5s)：视为总线挂死，先总线自救再重初始化；
          *    - 车静止（速度指令≈0）时锚定航向零点（原有逻辑保留）。 */
         {
@@ -472,16 +464,17 @@ void TaskDecision_Start(void *argument)
     uint8_t  ir_hold      = 0u;    /* 1=触发侧已清除，进入"清除后保持"计时 */
     uint32_t ir_clear_tk  = 0u;    /* 触发侧清除时刻（清除后保持窗口 IR_TURN_HOLD_MS 起算点） */
     /* 模式切换语义宏：自主模式(1/2)=自动巡航前进；模式3(遥控)=立即停止静止。
-     * 切换时完整复位转向/修偏状态机与航向基准，杜绝"上一模式残留状态带进新模式"。 */
+     * 切换时完整复位转向/修偏状态机与前向立定滞回锁存，杜绝残留状态带进新模式。
+     * 2026-12-20 去除陀螺仪控制后不再复位航向基准（MPU6050_ResetYaw 已移除）。 */
     #define ENTER_AUTO_MODE(m) do { g_decision.mode = (m); g_decision.rc_active = 0u; \
         g_decision.rc_speed_l = 0; g_decision.rc_speed_r = 0; \
         ir_st = 0u; ir_both = 0u; ir_esc_side = 0u; ir_hold = 0u; \
-        MPU6050_ResetYaw(); } while (0)
+        s_front_pivot = 0u; } while (0)
     #define ENTER_REMOTE_MODE() do { g_decision.mode = MODE_BLUETOOTH; g_decision.rc_active = 0u; \
         g_decision.rc_speed_l = 0; g_decision.rc_speed_r = 0; \
         g_decision.target_speed_l = 0; g_decision.target_speed_r = 0; \
         ir_st = 0u; ir_both = 0u; ir_esc_side = 0u; ir_hold = 0u; \
-        MPU6050_ResetYaw(); } while (0)
+        s_front_pivot = 0u; } while (0)
 
     for (;;) {
         /* ---------- 0. 模式按键（PD0/PD1/PD3，2026-08-24 新增） ----------
