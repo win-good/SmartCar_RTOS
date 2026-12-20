@@ -79,6 +79,7 @@
 /* 雷达/视觉参数（2026-12-20 按《距离判断表格》修订 L2 门限） */
 #define TH_RADAR_LVL1_CM    300u  /* 一级：雷达目标 ∈ (50cm,300cm]           */
 #define TH_RADAR_LVL2_CM     50u  /* 二级：雷达距离 ≤50cm（含雷达+视觉确认） */
+#define TH_RADAR_CRITICAL_CM 10u  /* 四级：模式2 雷达≤10cm=近点运动物体 → 立即制动（2026-12-20） */
 #define RADAR_MAX_CM        600u  /* LD2450 量程约 6m，超此值视为无效        */
 #define RADAR_TIMEOUT_MS    200u  /* 超过该时长无雷达上报 → 目标视为离开（2026-12-20 由800收紧） */
 #define VIS_TIMEOUT_MS      200u  /* 视觉目标记忆时长（2026-12-20 由800收紧至200ms渐消）        */
@@ -195,7 +196,7 @@ static uint8_t DistNear(uint16_t d, uint16_t th)
 
 /**
  * @brief  四级预警计算（2026-12-20 按《距离判断表格》修订，只返回当前最高级）
- *   四级：前超声波<3cm 或 后超声波<5cm 或 气体超标 → 红灯长鸣+强制制动
+ *   四级：前超声波<3cm 或 后超声波<5cm 或 气体超标 或 模式2雷达≤10cm → 红灯长鸣+强制制动
  *   三级：任一红外触发 或 前超声波<10cm(前向立定转向) → 黄灯滴答+立定转向
  *   二级：左/右/后<20cm 或 雷达≤50cm → 转向避让
  *   一级：前超声波<50cm 或 视觉识别到目标 或 雷达∈(50cm,300cm] → 减速
@@ -323,18 +324,19 @@ static void PlanModeNormal(const SensorData_t *s, Decision_t *out)
 }
 
 /**
- * @brief  模式2（智能避障）：融合仅用于"极近立定"与预警分级，运动逻辑与模式1 完全对齐
+ * @brief  模式2（智能避障）：融合≤10cm 四级立即制动，其余运动逻辑与模式1 完全对齐
  * @note   2026-12-20 对齐修订：旧版融合(50,300]减速直行 / ≤50 PlanVeer 会跳过
- *         侧向修偏，导致"模式2 侧向差速无反应"；现除融合≤10cm 立定外，
+ *         侧向修偏，导致"模式2 侧向差速无反应"；现除融合≤10cm 外，
  *         其余一律走 PlanModeNormal（前向滞回 + 侧向±15 + 巡航50）。
- *         雷达/视觉仍参与模式2 预警分级（见决策层融合叠加），不影响本对齐。
+ *         2026-12-20 再修订：融合≤10cm（雷达优先/视觉兜底）=近点运动物体，
+ *         由"原地右旋"改为四级预警+立即制动停止（决策层叠加同步升四级）。
  */
 static void PlanModeFusion(const SensorData_t *s, Decision_t *out)
 {
-    /* 融合 ≤10cm → 前向立定转向（与模式1 前向立定同档同动作） */
-    if (s->fusion_valid && (s->fusion_dist_cm <= TH_ALARM_CM)) {
-        out->target_speed_l =  SPEED_UTURN;
-        out->target_speed_r = -SPEED_UTURN;
+    /* 融合 ≤10cm → 四级预警+立即制动（近点运动物体立刻停，不再原地右旋） */
+    if (s->fusion_valid && (s->fusion_dist_cm <= TH_RADAR_CRITICAL_CM)) {
+        out->target_speed_l = 0;
+        out->target_speed_r = 0;
         return;
     }
     /* 其余与模式1 同逻辑：前向滞回立定 + 侧向±15 修偏 + 巡航50 */
@@ -543,10 +545,10 @@ void TaskDecision_Start(void *argument)
          * 保证静止→运动的第一个周期传感器就已参与 */
         g_decision.alert_level = CalcAlertLevel(&snap, prev_moving);
 
-        /* 模式2(智能避障) 融合叠加（只升不降，2026-12-20 门限同步：≤10→L3、≤50→L2、≤300→L1） */
+        /* 模式2(智能避障) 融合叠加（优先展现高级预警：多源取最高档；2026-12-20：≤10→L4、≤50→L2、≤300→L1） */
         if ((g_decision.mode == MODE_FUSION) && (snap.fusion_valid)) {
-            if ((snap.fusion_dist_cm <= TH_ALARM_CM) && (g_decision.alert_level < ALERT_LEVEL3))
-                g_decision.alert_level = ALERT_LEVEL3;
+            if ((snap.fusion_dist_cm <= TH_RADAR_CRITICAL_CM) && (g_decision.alert_level < ALERT_LEVEL4))
+                g_decision.alert_level = ALERT_LEVEL4;   /* 近点运动物体 → 四级+立即制动 */
             else if ((snap.fusion_dist_cm <= TH_RADAR_LVL2_CM) && (g_decision.alert_level < ALERT_LEVEL2))
                 g_decision.alert_level = ALERT_LEVEL2;
             else if ((snap.fusion_dist_cm <= TH_RADAR_LVL1_CM) && (g_decision.alert_level < ALERT_LEVEL1))
