@@ -3,9 +3,11 @@
  * @file    hcsr04.c
  * @brief   HC-SR04 四路超声波驱动实现
  * @note    测距流程（由 App 传感任务调用）：
- *           1) HCSR04_Trigger(idx)：拉高触发脚 ≥10us（DWT 微秒延时）
- *           2) TIM5 输入捕获中断测量回波脉宽（见 HAL_TIM_IC_CaptureCallback）
- *           3) HCSR04_GetDistanceCm(idx)：换算 cm
+ *           1) HCSR04_Trigger(idx)：拉高触发脚 ≥10us（DWT 微秒延时），
+ *              随后 GPIO 轮询同步测回波脉宽（30ms 超时判超量程）；
+ *           2) TIM5 输入捕获中断并行工作（见 HAL_TIM_IC_CaptureCallback），
+ *              捕获先完成时轮询不覆盖其有效值；
+ *           3) HCSR04_GetDistanceCm(idx)：换算 cm 并做仿射校准（宏在 hcsr04.h）。
  *          每次 Trigger 会先清空该通道状态，避免残留回波造成误读。
  ******************************************************************************
  */

@@ -64,7 +64,7 @@ extern UART_HandleTypeDef huart6;
 extern TIM_HandleTypeDef htim1;
 
 /* USER CODE BEGIN EV */
-extern DMA_HandleTypeDef hdma_i2c2_tx;   /* I2C2_TX DMA（OLED 非阻塞传输） */
+extern DMA_HandleTypeDef hdma_i2c2_tx;   /* I2C2_TX DMA（历史遗留；现 OLED 轮询，见 OLED.c） */
 extern I2C_HandleTypeDef hi2c2;          /* OLED 所用硬件 I2C2 */
 /* USER CODE END EV */
 

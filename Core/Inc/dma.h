@@ -39,7 +39,7 @@ extern "C" {
 /* USER CODE END Private defines */
 
 void MX_DMA_Init(void);
-void OLED_DMA_Init(void);              /* I2C2_TX DMA 通道配置（OLED 非阻塞传输用） */
+void OLED_DMA_Init(void);              /* I2C2_TX DMA 配置（历史非阻塞方案遗留；现 OLED 改轮询，见 OLED.c） */
 extern DMA_HandleTypeDef hdma_i2c2_tx; /* I2C2_TX DMA 句柄 */
 
 /* USER CODE BEGIN Prototypes */

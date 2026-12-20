@@ -86,7 +86,7 @@ typedef struct {
     uint16_t dist_back_cm;
     uint8_t  ir_left;          /* 左前红外(三级探测器,电位器≈10cm)：0=有障碍  1=无障碍 */
     uint8_t  ir_right;         /* 右前红外(三级探测器,电位器≈10cm)：0=有障碍  1=无障碍 */
-    int16_t  yaw_deg10;        /* MPU6050 累积航向角 ×10（互补滤波，°×10） */
+    int16_t  yaw_deg10;        /* MPU6050 陀螺Y积分累积航向 ×10（°×10；2026-12-20 起仅遥测） */
     int16_t  gz_dps10;         /* MPU6050 Z 轴角速度 ×10（°/s ×10） */
     uint8_t  mpu_ok;           /* MPU6050 通信：1=正常 0=异常 */
     uint16_t mq2_raw;          /* MQ-2 烟雾 ADC 原始值 0~4095 */
