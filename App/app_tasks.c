@@ -965,18 +965,16 @@ void TaskDisplay_Start(void *argument)
 {
     (void)argument;
 
-    /* --- 开机版本横幅：上电先显示 2 秒固件版本号，一眼确认板内是否最新固件，
-     * 杜绝"改了代码没重新烧录"导致的误判。版本号约定：FW_Vx.y，每次交付递增。
-     * 2026-09-05：电机不转真因已确认为 LM2596 稳压模块负载不足（供电问题），
-     * 排查期临时加的 RST 复位原因探针已移除，恢复纯净横幅。 */
-    #define FW_VERSION_STR "FW V3.9"
+    /* --- 开机版本横幅：上电先显示 2 秒版本号+日期，一眼确认板内是否最新固件，
+     * 杜绝"改了代码没重新烧录"导致的误判。
+     * 版本号/日期唯一来源为 app_rtos.h 的 FW_VERSION_STR / FW_DATE_STR：
+     * 工程版本变更只改那两个宏，本横幅自动同步，无需改这里。 */
     OLED_Clear();
     OLED_ShowString(0, 8,  "SmartCar",  OLED_8X16);
     OLED_ShowString(0, 24, FW_VERSION_STR, OLED_8X16);
-    OLED_ShowString(0, 40, "2026-09-05", OLED_6X8);
+    OLED_ShowString(0, 40, FW_DATE_STR, OLED_6X8);
     OLED_Update();
     osDelay(2000);
-    #undef FW_VERSION_STR
 
     for (;;) {
         /* 可靠性双保险（本任务 50ms 周期，是唯一稳定慢节奏任务）：
