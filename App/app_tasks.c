@@ -79,7 +79,7 @@
 /* 雷达/视觉参数（2026-12-20 按《距离判断表格》修订 L2 门限） */
 #define TH_RADAR_LVL1_CM    300u  /* 一级：雷达目标 ∈ (50cm,300cm]           */
 #define TH_RADAR_LVL2_CM     50u  /* 二级：雷达距离 ≤50cm（含雷达+视觉确认） */
-#define TH_RADAR_CRITICAL_CM 10u  /* 四级：模式2 雷达≤10cm=近点运动物体 → 立即制动（2026-12-20） */
+#define TH_RADAR_CRITICAL_CM 10u  /* 四级：模式2 雷达≤10cm=近点运动物体 → 立即制动+AEB锁存（2026-12-21） */
 #define RADAR_MAX_CM        600u  /* LD2450 量程约 6m，超此值视为无效        */
 #define RADAR_TIMEOUT_MS    200u  /* 超过该时长无雷达上报 → 目标视为离开（2026-12-20 由800收紧） */
 #define VIS_TIMEOUT_MS      200u  /* 视觉目标记忆时长（2026-12-20 由800收紧至200ms渐消）        */
@@ -496,6 +496,11 @@ void TaskDecision_Start(void *argument)
                 (g_decision.mode != MODE_BLUETOOTH)) {
                 ENTER_REMOTE_MODE();   /* 遥控指令跨模式下发 → 先切模式3（随后该指令立即执行） */
             }
+            /* 2026-12-21 AEB锁存解除：仅蓝牙遥控运动指令(W/S/A/D/U)解除紧急制动锁存，
+             * 模拟智能辅助驾驶紧急制动后由驾驶员判断是否继续行驶；X 与模式切换不解除 */
+            if ((cmd.cmd >= BT_CMD_FWD) && (cmd.cmd <= BT_CMD_UTURN)) {
+                g_decision.estop_latched = 0u;
+            }
             switch (cmd.cmd) {
                 case BT_CMD_MODE1: ENTER_AUTO_MODE(MODE_NORMAL); break;  /* 切模式1 → 自动前进 */
                 case BT_CMD_MODE2: ENTER_AUTO_MODE(MODE_FUSION); break;  /* 切模式2 → 自动前进 */
@@ -547,28 +552,41 @@ void TaskDecision_Start(void *argument)
 
         /* 模式2(智能避障) 融合叠加（优先展现高级预警：多源取最高档；2026-12-20：≤10→L4、≤50→L2、≤300→L1） */
         if ((g_decision.mode == MODE_FUSION) && (snap.fusion_valid)) {
-            if ((snap.fusion_dist_cm <= TH_RADAR_CRITICAL_CM) && (g_decision.alert_level < ALERT_LEVEL4))
-                g_decision.alert_level = ALERT_LEVEL4;   /* 近点运动物体 → 四级+立即制动 */
+            if (snap.fusion_dist_cm <= TH_RADAR_CRITICAL_CM) {
+                g_decision.estop_latched = 1u;   /* AEB锁存：雷达超时/目标离开不解除，仅蓝牙运动指令解除 */
+                if (g_decision.alert_level < ALERT_LEVEL4)
+                    g_decision.alert_level = ALERT_LEVEL4;   /* 近点运动物体 → 四级+立即制动 */
+            }
             else if ((snap.fusion_dist_cm <= TH_RADAR_LVL2_CM) && (g_decision.alert_level < ALERT_LEVEL2))
                 g_decision.alert_level = ALERT_LEVEL2;
             else if ((snap.fusion_dist_cm <= TH_RADAR_LVL1_CM) && (g_decision.alert_level < ALERT_LEVEL1))
                 g_decision.alert_level = ALERT_LEVEL1;
         }
+        /* AEB锁存期间恒四级：雷达200ms超时/目标离开/切换模式都不解除声光与制动 */
+        if (g_decision.estop_latched) {
+            g_decision.alert_level = ALERT_LEVEL4;
+        }
 
         /* ---------- 4. 按模式规划 ---------- */
-        switch (g_decision.mode) {
-        case MODE_NORMAL:  PlanModeNormal(&snap, &g_decision); break;
-        case MODE_FUSION:  PlanModeFusion(&snap, &g_decision); break;
-        case MODE_BLUETOOTH:
-            if (g_decision.rc_active) {
-                g_decision.target_speed_l = g_decision.rc_speed_l;
-                g_decision.target_speed_r = g_decision.rc_speed_r;
-            } else {
-                g_decision.target_speed_l = 0;   /* 无遥控指令保持停止，不留上一轮速度 */
-                g_decision.target_speed_r = 0;
+        if (g_decision.estop_latched) {
+            /* AEB锁存期间跳过一切规划：长久制动，恒四级（见下方叠加后强制） */
+            g_decision.target_speed_l = 0;
+            g_decision.target_speed_r = 0;
+        } else {
+            switch (g_decision.mode) {
+            case MODE_NORMAL:  PlanModeNormal(&snap, &g_decision); break;
+            case MODE_FUSION:  PlanModeFusion(&snap, &g_decision); break;
+            case MODE_BLUETOOTH:
+                if (g_decision.rc_active) {
+                    g_decision.target_speed_l = g_decision.rc_speed_l;
+                    g_decision.target_speed_r = g_decision.rc_speed_r;
+                } else {
+                    g_decision.target_speed_l = 0;   /* 无遥控指令保持停止，不留上一轮速度 */
+                    g_decision.target_speed_r = 0;
+                }
+                break;
+            default: g_decision.mode = MODE_NORMAL; break;
             }
-            break;
-        default: g_decision.mode = MODE_NORMAL; break;
         }
 
         /* ---------- 5. 红外反向转向状态机（v3：防换向 + 硬上限 + 卡角逃逸 + 清除后保持） ----------
@@ -787,6 +805,11 @@ void TaskBt_Start(void *argument)
                 }
                 else { hit = 0u; Bt_Send("[ERR] Unknown\r\n"); }
                 if (hit && (cmd.cmd != 0u)) {
+                    /* 2026-12-21：AEB锁存下收到运动指令 → 回传解除提示（驾驶员已接管） */
+                    if ((cmd.cmd >= BT_CMD_FWD) && (cmd.cmd <= BT_CMD_UTURN) &&
+                        g_decision.estop_latched) {
+                        Bt_Send("[OK] AEB-RELEASE\r\n");
+                    }
                     /* 遥控指令(含X)且不在模式3：arg[0]=1 提示决策任务自动切模式3；
                      * 决策侧另按指令类型兜底判定，双保险保证 U/X 跨模式必切必生效 */
                     if ((cmd.cmd >= BT_CMD_FWD) && (cmd.cmd <= BT_CMD_STOP) &&
@@ -1129,6 +1152,7 @@ void TaskDisplay_Start(void *argument)
             if ((mv && (DistNear(g_sensor.dist_front_cm, TH_CRITICAL_CM) ||
                 DistNear(g_sensor.dist_back_cm,  TH_BACK_CRITICAL_CM))) ||
                 (g_sensor.mq2_ok == 0u)) strcat(l3, "4 ");
+            if (g_decision.estop_latched) strcat(l3, "AEB ");   /* 锁存提示：需蓝牙W等运动指令解除 */
             snprintf(buf, sizeof(buf), "ALARM:%-13s", (l3[0] ? l3 : "--"));
             OLED_ShowString(0, 48, "                     ", OLED_6X8);
             OLED_ShowString(0, 48, buf, OLED_6X8);

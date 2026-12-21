@@ -119,6 +119,7 @@ typedef struct {
     int16_t  rc_speed_r;
     uint8_t  rc_active;        /* 1=本周期内有遥控指令（模式3 才使用） */
     uint8_t  moving;           /* 1=运动中（2026-08-29：静止时超声波/红外不参与，方便调试） */
+    uint8_t  estop_latched;    /* 1=雷达AEB紧急制动锁存：长久制动，仅蓝牙遥控运动指令(W/S/A/D/U)解除 */
 } Decision_t;
 
 /* 蓝牙/K230 解析后的指令（队列元素） */
