@@ -7,7 +7,7 @@
  *   一级预警 ：前超声波<50cm 或 视觉识别到目标(人体/车辆) 或 雷达目标(50cm,300cm]
  *              → 减速；【绿灯，蜂鸣器静音】
  *   二级预警 ：左/右/后超声波<20cm 或 雷达距离≤50cm
- *              （雷达+视觉共同确认也走此档）→ 转向避让；黄灯；3kHz 50ms 间歇
+ *              （雷达单独≤50cm 即走此档，无需 K230 确认）→ 转向避让；黄灯；3kHz 50ms 间歇
  *   三级预警 ：任一红外触发(左/右电位器均调至约10cm) 或 前超声波≤10cm
  *              → 黄灯(与二级共用)；2.5kHz 滴答变调；红外立定转向/前向立定转向
  *   四级警报 ：前超声波<3cm 或 后超声波<5cm 或 烟雾超阈值(ADC≥2000)
@@ -78,7 +78,7 @@
 
 /* 雷达/视觉参数（2026-12-20 按《距离判断表格》修订 L2 门限） */
 #define TH_RADAR_LVL1_CM    300u  /* 一级：雷达目标 ∈ (50cm,300cm]           */
-#define TH_RADAR_LVL2_CM     50u  /* 二级：雷达距离 ≤50cm（含雷达+视觉确认） */
+#define TH_RADAR_LVL2_CM     50u  /* 二级：雷达距离 ≤50cm（雷达单独即可，无需视觉确认） */
 #define TH_RADAR_CRITICAL_CM 10u  /* 四级：模式2 雷达≤10cm=近点运动物体 → 立即制动+AEB锁存（2026-12-21） */
 #define RADAR_MAX_CM        600u  /* LD2450 量程约 6m，超此值视为无效        */
 #define RADAR_TIMEOUT_MS    200u  /* 超过该时长无雷达上报 → 目标视为离开（2026-12-20 由800收紧） */
@@ -222,7 +222,7 @@ static uint8_t CalcAlertLevel(const SensorData_t *s, uint8_t moving)
         return ALERT_LEVEL3;
     }
 
-    /* --- 二级：侧/后<20cm / 雷达≤50cm（雷达+视觉共同确认同档） --- */
+    /* --- 二级：侧/后<20cm / 雷达≤50cm（雷达单独即可，无需视觉确认） --- */
     if (DistNear(s->dist_left_cm,  TH_SIDE_CM) ||
         DistNear(s->dist_right_cm, TH_SIDE_CM) ||
         DistNear(s->dist_back_cm,  TH_SIDE_CM)) {
