@@ -4,10 +4,10 @@
  * @brief   毕设智能小车 FreeRTOS 任务框架 —— 七个任务的实现
  *
  * 【2026-12-20 按《距离/动作判断表格》修订】（高级覆盖低级，声光显示互斥只显最高级）：
- *   一级预警 ：前超声波<50cm 或 视觉识别到目标(人体/车辆) 或 雷达目标(50cm,300cm]
- *              → 减速；【绿灯，蜂鸣器静音】
- *   二级预警 ：左/右/后超声波<20cm 或 雷达距离≤50cm
- *              （雷达单独≤50cm 即走此档，无需 K230 确认）→ 转向避让；黄灯；3kHz 50ms 间歇
+ *   一级预警 ：前超声波<50cm 或 视觉识别到目标(人体/车辆) 或 雷达目标(50cm,300cm]且K230已识别
+ *              → 减速；【绿灯，蜂鸣器静音】（2026-12-22 雷达一/二级加 K230 前置抗相对运动误报）
+ *   二级预警 ：左/右/后超声波<20cm 或 雷达距离≤50cm且K230已识别
+ *              （雷达≤50cm 需 K230 确认才走此档；≤10cm 四级无需）→ 转向避让；黄灯；3kHz 50ms 间歇
  *   三级预警 ：任一红外触发(左/右电位器均调至约10cm) 或 前超声波≤10cm
  *              → 黄灯(与二级共用)；2.5kHz 滴答变调；红外立定转向/前向立定转向
  *   四级警报 ：前超声波<3cm 或 后超声波<5cm 或 烟雾超阈值(ADC≥2000)
@@ -77,8 +77,8 @@
                                    * 起算）：即使红外一直触发，到点也强制逃逸直行 */
 
 /* 雷达/视觉参数（2026-12-20 按《距离判断表格》修订 L2 门限） */
-#define TH_RADAR_LVL1_CM    300u  /* 一级：雷达目标 ∈ (50cm,300cm]           */
-#define TH_RADAR_LVL2_CM     50u  /* 二级：雷达距离 ≤50cm（雷达单独即可，无需视觉确认） */
+#define TH_RADAR_LVL1_CM    300u  /* 一级：雷达 ∈ (50cm,300cm] 且 K230 已识别（2026-12-22 前置） */
+#define TH_RADAR_LVL2_CM     50u  /* 二级：雷达 ≤50cm 且 K230 已识别（2026-12-22 前置）；≤10cm 四级无需 */
 #define TH_RADAR_CRITICAL_CM 10u  /* 四级：模式2 雷达≤10cm=近点运动物体 → 立即制动+AEB锁存（2026-12-21） */
 #define RADAR_MAX_CM        600u  /* LD2450 量程约 6m，超此值视为无效        */
 #define RADAR_TIMEOUT_MS    200u  /* 超过该时长无雷达上报 → 目标视为离开（2026-12-20 由800收紧） */
@@ -87,6 +87,8 @@
  * （墙/桌腿/家具等），不参与预警——解决近处静止物误报二级。
  * 调大=只报明显运动的目标（更抗误报）；调 0=完全不过滤（旧行为）。 */
 #define RADAR_MIN_SPEED_CMS  5u
+/* 2026-12-22：车运动时静止环境相对小车呈运动，速度过滤不足以抗误报，
+ * 故雷达一/二级另加 K230 已识别目标前置；≤10cm 四级 AEB 不受前置限制 */
 
 /* 前向立定转向滞回退出门限：前>20cm 恢复直行（≤10 进入、10~20 保持，2026-12-20） */
 #define TH_PIVOT_EXIT_CM     20u
@@ -198,8 +200,8 @@ static uint8_t DistNear(uint16_t d, uint16_t th)
  * @brief  四级预警计算（2026-12-20 按《距离判断表格》修订，只返回当前最高级）
  *   四级：前超声波<3cm 或 后超声波<5cm 或 气体超标 或 模式2雷达≤10cm → 红灯长鸣+强制制动
  *   三级：任一红外触发 或 前超声波<10cm(前向立定转向) → 黄灯滴答+立定转向
- *   二级：左/右/后<20cm 或 雷达≤50cm → 转向避让
- *   一级：前超声波<50cm 或 视觉识别到目标 或 雷达∈(50cm,300cm] → 减速
+ *   二级：左/右/后<20cm 或 雷达≤50cm且K230已识别 → 转向避让
+ *   一级：前超声波<50cm 或 视觉识别到目标 或 雷达(50,300cm]且K230已识别 → 减速
  */
 static uint8_t CalcAlertLevel(const SensorData_t *s, uint8_t moving)
 {
@@ -222,13 +224,15 @@ static uint8_t CalcAlertLevel(const SensorData_t *s, uint8_t moving)
         return ALERT_LEVEL3;
     }
 
-    /* --- 二级：侧/后<20cm / 雷达≤50cm（雷达单独即可，无需视觉确认） --- */
+    /* --- 二级：侧/后<20cm / 雷达≤50cm 且 K230 已识别目标（2026-12-22 视觉确认前置） --- */
     if (DistNear(s->dist_left_cm,  TH_SIDE_CM) ||
         DistNear(s->dist_right_cm, TH_SIDE_CM) ||
         DistNear(s->dist_back_cm,  TH_SIDE_CM)) {
         return ALERT_LEVEL2;
     }
-    if (s->radar_present && (s->radar_dist_cm <= TH_RADAR_LVL2_CM)) {
+    /* 雷达≤50cm 需 K230 回传识别到目标才报二级；无识别则无反应（≤10cm 四级不受此限） */
+    if (s->radar_present && (s->radar_dist_cm <= TH_RADAR_LVL2_CM) &&
+        (s->vis_target_seen != 0u)) {
         return ALERT_LEVEL2;
     }
 
@@ -239,7 +243,9 @@ static uint8_t CalcAlertLevel(const SensorData_t *s, uint8_t moving)
     if (s->vis_target_seen) {
         return ALERT_LEVEL1;
     }
-    if (s->radar_present && (s->radar_dist_cm <= TH_RADAR_LVL1_CM)) {
+    /* 2026-12-22：雷达一级亦需 K230 确认——车运动时环境相对运动易误报 */
+    if (s->radar_present && (s->radar_dist_cm <= TH_RADAR_LVL1_CM) &&
+        (s->vis_target_seen != 0u)) {
         return ALERT_LEVEL1;
     }
     return ALERT_NONE;
@@ -550,17 +556,19 @@ void TaskDecision_Start(void *argument)
          * 保证静止→运动的第一个周期传感器就已参与 */
         g_decision.alert_level = CalcAlertLevel(&snap, prev_moving);
 
-        /* 模式2(智能避障) 融合叠加（优先展现高级预警：多源取最高档；2026-12-20：≤10→L4、≤50→L2、≤300→L1） */
+        /* 模式2(智能避障) 融合叠加（优先展现高级预警：多源取最高档；≤10→L4无需视觉、≤50→L2与≤300→L1需K230确认） */
         if ((g_decision.mode == MODE_FUSION) && (snap.fusion_valid)) {
             if (snap.fusion_dist_cm <= TH_RADAR_CRITICAL_CM) {
                 g_decision.estop_latched = 1u;   /* AEB锁存：雷达超时/目标离开不解除，仅蓝牙运动指令解除 */
                 if (g_decision.alert_level < ALERT_LEVEL4)
                     g_decision.alert_level = ALERT_LEVEL4;   /* 近点运动物体 → 四级+立即制动 */
             }
-            else if ((snap.fusion_dist_cm <= TH_RADAR_LVL2_CM) && (g_decision.alert_level < ALERT_LEVEL2))
-                g_decision.alert_level = ALERT_LEVEL2;
-            else if ((snap.fusion_dist_cm <= TH_RADAR_LVL1_CM) && (g_decision.alert_level < ALERT_LEVEL1))
-                g_decision.alert_level = ALERT_LEVEL1;
+            else if ((snap.fusion_dist_cm <= TH_RADAR_LVL2_CM) && (snap.vis_target_seen != 0u) &&
+                     (g_decision.alert_level < ALERT_LEVEL2))
+                g_decision.alert_level = ALERT_LEVEL2;   /* ≤50 需 K230 确认（2026-12-22） */
+            else if ((snap.fusion_dist_cm <= TH_RADAR_LVL1_CM) && (snap.vis_target_seen != 0u) &&
+                     (g_decision.alert_level < ALERT_LEVEL1))
+                g_decision.alert_level = ALERT_LEVEL1;   /* (50,300] 亦需 K230 确认 */
         }
         /* AEB锁存期间恒四级：雷达200ms超时/目标离开/切换模式都不解除声光与制动 */
         if (g_decision.estop_latched) {
@@ -1142,11 +1150,13 @@ void TaskDisplay_Start(void *argument)
             l3[0] = '\0';
             uint8_t mv = g_decision.moving;  /* 2026-08-29：静止不显示触发源（气体四级除外） */
             if (mv && (DistNear(g_sensor.dist_front_cm, TH_WARN_CM) || g_sensor.vis_target_seen ||
-                (g_sensor.radar_present && (g_sensor.radar_dist_cm <= TH_RADAR_LVL1_CM)))) strcat(l3, "1 ");
+                (g_sensor.radar_present && (g_sensor.radar_dist_cm <= TH_RADAR_LVL1_CM) &&
+                 g_sensor.vis_target_seen))) strcat(l3, "1 ");
             if (mv && (DistNear(g_sensor.dist_left_cm,  TH_SIDE_CM)  ||
                 DistNear(g_sensor.dist_right_cm, TH_SIDE_CM)  ||
                 DistNear(g_sensor.dist_back_cm,  TH_SIDE_CM)  ||
-                (g_sensor.radar_present && (g_sensor.radar_dist_cm <= TH_RADAR_LVL2_CM)))) strcat(l3, "2 ");
+                (g_sensor.radar_present && (g_sensor.radar_dist_cm <= TH_RADAR_LVL2_CM) &&
+                 g_sensor.vis_target_seen))) strcat(l3, "2 ");
             if (mv && ((g_sensor.ir_left == 0u) || (g_sensor.ir_right == 0u) ||
                 DistNear(g_sensor.dist_front_cm, TH_ALARM_CM))) strcat(l3, "3 ");
             if ((mv && (DistNear(g_sensor.dist_front_cm, TH_CRITICAL_CM) ||
